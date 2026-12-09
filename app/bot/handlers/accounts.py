@@ -216,7 +216,7 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
                 target_account_id=acc_id,
             )
         elif action == "cancel_auth":
-            await ctx.account_manager.cancel_auth_session(acc_id)
+            await ctx.account_manager.cancel_auth_session(acc_id, edit_bot_message=False)
             await query.answer("Login session cancelled.")
             await _send_accounts_list(query, ctx, page=0)
         elif action == "remove":
@@ -248,7 +248,8 @@ async def _start_auth_link(
         target_account_id=target_account_id,
     )
     login_url = f"{ctx.settings.public_base_url}/auth/{session.token}"
-    ttl_min = max(1, int((session.expires_at - session.created_at).total_seconds() // 60))
+    ttl_sec = max(60.0, (session.expires_at - session.created_at).total_seconds())
+    ttl_min = max(1, round(ttl_sec / 60))
 
     rows: list[list[InlineKeyboardButton]] = []
     if login_url.startswith("https://"):
@@ -263,11 +264,13 @@ async def _start_auth_link(
     title = "Reauthenticate Telegram Account" if purpose == AuthSessionPurpose.REAUTH else "Connect Telegram User Account"
     text = (
         f"{e(':key:')} <b>{title}</b>\n\n"
-        f"Open the single-use secure login link below within <b>{ttl_min} minutes</b>:\n"
+        f"Open the single-use secure login link below within <b>{ttl_min} minute{'s' if ttl_min != 1 else ''}</b>:\n"
         f"<code>{html.escape(login_url)}</code>\n\n"
         f"{e(':shield:')} <i>Never send phone numbers, OTP codes, or 2FA passwords in Telegram chat.</i>"
     )
-    await safe_edit_or_reply(target, text, reply_markup=InlineKeyboardMarkup(rows))
+    sent_msg = await safe_edit_or_reply(target, text, reply_markup=InlineKeyboardMarkup(rows))
+    if sent_msg is not None:
+        await ctx.account_manager.register_auth_message(session.token, sent_msg.id, ttl_sec)
 
 
 async def _send_accounts_list(target: Message | CallbackQuery, ctx: BotContext, page: int) -> None:

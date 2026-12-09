@@ -30,6 +30,8 @@ from pyrogram.errors import (
     UserDeactivated,
 )
 
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
 from app.bot.formatters import format_archive_caption, mask_phone_number
 from app.db.mongo import MongoStore
 from app.models.account import (
@@ -115,6 +117,7 @@ class AccountManager:
         self._bot_username: Optional[str] = None
         self._relay_futures: dict[str, asyncio.Future] = {}
         self._last_session_check: dict[str, datetime] = {}
+        self._auth_expiry_tasks: dict[str, asyncio.Task[None]] = {}
         self._stopped = False
 
     def set_notification_callbacks(
@@ -173,6 +176,10 @@ class AccountManager:
 
     async def stop_all(self) -> None:
         self._stopped = True
+        for token in list(self._auth_expiry_tasks.keys()):
+            task = self._auth_expiry_tasks.pop(token, None)
+            if task and not task.done():
+                task.cancel()
         for token in list(self._pending_auth.keys()):
             await self._cleanup_pending_auth(token)
         for account_id in list(self._runtimes.keys()):
@@ -504,9 +511,18 @@ class AccountManager:
         old_tokens = await self._store.cancel_admin_auth_sessions(admin_id)
         for old_tok in old_tokens:
             await self._cleanup_pending_auth(old_tok)
+            old_task = self._auth_expiry_tasks.pop(old_tok, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+            old_sess = await self._store.get_auth_session(old_tok)
+            if old_sess and old_sess.notify_message_id:
+                await self._update_auth_bot_message(
+                    old_sess.notify_chat_id,
+                    old_sess.notify_message_id,
+                    "⏱️ <b>Login session replaced by a newer link.</b>",
+                )
 
-        settings = await self._store.get_settings()
-        ttl_seconds = min(settings.auth_session_ttl_seconds, 120)
+        ttl_seconds = 300
         token = secrets.token_urlsafe(32)
         now = utc_now()
         session = AuthSession(
@@ -515,10 +531,76 @@ class AccountManager:
             target_account_id=target_account_id,
             requested_by_admin_id=admin_id,
             notify_chat_id=notify_chat_id,
+            created_at=now,
             expires_at=now + timedelta(seconds=ttl_seconds),
         )
         await self._store.create_auth_session(session)
         return session
+
+    async def register_auth_message(
+        self, token: str, message_id: int, ttl_seconds: float
+    ) -> None:
+        """Bind the Telegram link message to this session and schedule automatic expiry UI cleanup."""
+        await self._store.update_auth_session(token, notify_message_id=message_id)
+        prev = self._auth_expiry_tasks.pop(token, None)
+        if prev and not prev.done():
+            prev.cancel()
+
+        async def _expire_after_ttl() -> None:
+            try:
+                await asyncio.sleep(max(1.0, ttl_seconds))
+                sess = await self._store.get_auth_session(token)
+                if not sess or sess.used or sess.step in (
+                    AuthSessionStep.COMPLETED,
+                    AuthSessionStep.CANCELLED,
+                    AuthSessionStep.EXPIRED,
+                ):
+                    return
+                await self._store.update_auth_session(
+                    token, step=AuthSessionStep.EXPIRED, used=True
+                )
+                await self._cleanup_pending_auth(token)
+                if sess.notify_message_id:
+                    await self._update_auth_bot_message(
+                        sess.notify_chat_id,
+                        sess.notify_message_id,
+                        "⏱️ <b>Login session expired.</b>\n"
+                        "Use /adduseraccount to generate a new link.",
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("Auth expiry timer error for %s: %s", token[:8], exc)
+            finally:
+                self._auth_expiry_tasks.pop(token, None)
+
+        self._auth_expiry_tasks[token] = asyncio.create_task(
+            _expire_after_ttl(), name=f"auth-expire-{token[:8]}"
+        )
+
+    async def _update_auth_bot_message(
+        self, chat_id: int, message_id: int, text: str
+    ) -> None:
+        if not self._bot_client:
+            return
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("⬅️ Back", callback_data="menu:accounts:0"),
+                    InlineKeyboardButton("🗑️ Delete", callback_data="msg:delete"),
+                ]
+            ]
+        )
+        try:
+            await self._bot_client.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+            )
+        except Exception:
+            pass
 
     async def _validate_auth_session(self, token: str) -> AuthSession:
         session = await self._store.get_auth_session(token)
@@ -698,11 +780,21 @@ class AccountManager:
             account = await self._finalize_auth(session, pending)
             return {"status": "completed", "account_id": account.account_id}
 
-    async def cancel_auth_session(self, token: str) -> None:
+    async def cancel_auth_session(self, token: str, *, edit_bot_message: bool = True) -> None:
+        task = self._auth_expiry_tasks.pop(token, None)
+        if task and not task.done():
+            task.cancel()
+        sess = await self._store.get_auth_session(token)
         await self._cleanup_pending_auth(token)
         await self._store.update_auth_session(
             token, step=AuthSessionStep.CANCELLED, used=True
         )
+        if edit_bot_message and sess and sess.notify_message_id:
+            await self._update_auth_bot_message(
+                sess.notify_chat_id,
+                sess.notify_message_id,
+                "❌ <b>Login session cancelled.</b>",
+            )
 
     async def _cleanup_pending_auth(self, token: str) -> None:
         pending = self._pending_auth.pop(token, None)
@@ -715,6 +807,15 @@ class AccountManager:
     async def _finalize_auth(
         self, session: AuthSession, pending: PendingAuthState
     ) -> TelegramAccount:
+        task = self._auth_expiry_tasks.pop(session.token, None)
+        if task and not task.done():
+            task.cancel()
+        if session.notify_message_id:
+            await self._update_auth_bot_message(
+                session.notify_chat_id,
+                session.notify_message_id,
+                "✅ <b>Login session completed.</b>",
+            )
         try:
             me = await pending.client.get_me()
             raw_session_string = await pending.client.export_session_string()

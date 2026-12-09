@@ -35,7 +35,7 @@ class AppSettings(BaseModel):
     encrypted_provider_tokens: dict[str, str] = Field(default_factory=dict)
     encrypted_bot_session_string: Optional[str] = Field(default=None)
     large_history_confirm_threshold: int = Field(default=5, ge=1, le=100)
-    auth_session_ttl_seconds: int = Field(default=120, ge=60, le=1800)
+    auth_session_ttl_seconds: int = Field(default=300, ge=60, le=1800)
 
     updated_at: datetime = Field(default_factory=utc_now)
 

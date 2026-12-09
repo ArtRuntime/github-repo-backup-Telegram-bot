@@ -75,7 +75,7 @@ python -m app.main
 - `/admins` — Manage administrator IDs
 
 ### Telegram Accounts
-- `/adduseraccount` — Generate a 2-minute login link (phone or session string)
+- `/adduseraccount` — Generate a 5-minute login link (phone or session string)
 - `/useraccounts`, `/accountstatus` — View connected accounts and stats
 - `/checkaccount <id>` — Verify an account's session against Telegram
 - `/pauseuseraccount <id>` / `/resumeuseraccount <id>` — Pause or resume uploads

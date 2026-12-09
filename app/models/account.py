@@ -79,6 +79,9 @@ class AuthSession(BaseModel):
     )
     requested_by_admin_id: int = Field(..., description="Admin Telegram user ID")
     notify_chat_id: int = Field(..., description="Chat ID to notify upon completion")
+    notify_message_id: Optional[int] = Field(
+        default=None, description="Telegram message ID holding the login link"
+    )
     step: AuthSessionStep = Field(default=AuthSessionStep.AWAITING_PHONE)
     used: bool = Field(default=False)
     created_at: datetime = Field(default_factory=utc_now)

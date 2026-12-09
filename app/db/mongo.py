@@ -223,12 +223,15 @@ class MongoStore:
         *,
         step: Optional[AuthSessionStep] = None,
         used: Optional[bool] = None,
+        notify_message_id: Optional[int] = None,
     ) -> None:
         fields: dict[str, Any] = {}
         if step is not None:
             fields["step"] = step.value
         if used is not None:
             fields["used"] = used
+        if notify_message_id is not None:
+            fields["notify_message_id"] = notify_message_id
         if fields:
             await self.db["auth_sessions"].update_one({"token": token}, {"$set": fields})
 
