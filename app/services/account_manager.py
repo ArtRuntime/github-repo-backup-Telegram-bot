@@ -18,20 +18,25 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import (
     AuthKeyUnregistered,
     BadRequest,
+    ChatAdminRequired,
+    ChatWriteForbidden,
     FloodWait,
     PasswordHashInvalid,
     PhoneCodeExpired,
     PhoneCodeInvalid,
     PhoneNumberInvalid,
+    RightForbidden,
     SessionExpired,
     SessionPasswordNeeded,
     SessionRevoked,
     Unauthorized,
+    UserBannedInChannel,
     UserDeactivated,
 )
 
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.bot.permissions import check_bot_chat_permissions, format_permission_fallback_html
 from app.bot.formatters import format_archive_caption, mask_phone_number
 from app.db.mongo import MongoStore
 from app.models.account import (
@@ -132,6 +137,12 @@ class AccountManager:
         """Send an HTML notification to all configured administrators."""
         if self._notify_all_admins:
             await self._notify_all_admins(text)
+
+    async def _notify_repo_owner_and_admins(self, owner_user_id: int, text: str) -> None:
+        app_settings = await self._store.get_settings()
+        if self._notify_admin and owner_user_id not in app_settings.admin_user_ids:
+            await self._notify_admin(owner_user_id, text)
+        await self.notify_all_admins(text)
 
     def set_bot_relay(self, bot_client: Client, bot_username: str) -> None:
         """Register the management bot client & username for user-to-bot file relay."""
@@ -1048,6 +1059,30 @@ class AccountManager:
         zip_path = self._archiver.make_temp_path(task_id, filename)
 
         try:
+            if not self._bot_client or not self._bot_username:
+                raise RuntimeError("Management bot relay is not initialized yet.")
+
+            valid_chat_ids: list[int] = []
+            perm_errors: list[str] = []
+            for cid in task.destination_chat_ids:
+                ok, reason = await check_bot_chat_permissions(self._bot_client, cid)
+                if ok:
+                    valid_chat_ids.append(cid)
+                else:
+                    perm_errors.append(f"{cid}: {reason}")
+            if not valid_chat_ids:
+                raise PermissionError(
+                    "Bot lacks send permissions in all destination chats: " + "; ".join(perm_errors)
+                )
+            if perm_errors:
+                warn_msg = format_permission_fallback_html(
+                    ", ".join(str(c) for c in task.destination_chat_ids if c not in valid_chat_ids),
+                    "; ".join(perm_errors),
+                    repo_name=repo.full_name,
+                    bot_username=self._bot_username,
+                )
+                await self._notify_repo_owner_and_admins(repo.added_by_admin_id, warn_msg)
+
             settings = await self._store.get_settings()
 
             async def _on_storage_wait(free_mb: float, req_mb: float) -> None:
@@ -1145,10 +1180,7 @@ class AccountManager:
                 },
             )
 
-            if not self._bot_client or not self._bot_username:
-                raise RuntimeError("Management bot relay is not initialized yet.")
-
-            sent_messages: dict[str, list[int]] = {str(cid): [] for cid in task.destination_chat_ids}
+            sent_messages: dict[str, list[int]] = {str(cid): [] for cid in valid_chat_ids}
             loop = asyncio.get_running_loop()
 
             for idx, part_path in enumerate(prepared.upload_paths, start=1):
@@ -1177,7 +1209,7 @@ class AccountManager:
 
                     file_id = bot_msg.document.file_id
                     # 2. Bot forwards/sends via file_id to each destination chat without downloading
-                    for chat_id in task.destination_chat_ids:
+                    for chat_id in valid_chat_ids:
                         dest_msg = await self._send_document_with_floodwait(
                             self._bot_client,
                             chat_id=chat_id,
@@ -1208,7 +1240,7 @@ class AccountManager:
                     f"Download all {prepared.part_count} parts into the same folder and run:\n"
                     f"<code>python {script_path.name}</code>"
                 )
-                for chat_id in task.destination_chat_ids:
+                for chat_id in valid_chat_ids:
                     script_msg = await self._send_document_with_floodwait(
                         self._bot_client,
                         chat_id=chat_id,
@@ -1278,6 +1310,26 @@ class AccountManager:
                 f"• <b>Error:</b> {html.escape(str(exc))}\n"
                 f"• <b>Cleanup:</b> All temporary files have been removed."
             )
+
+        except (ChatWriteForbidden, ChatAdminRequired, RightForbidden, UserBannedInChannel) as exc:
+            msg = format_permission_fallback_html(
+                ", ".join(str(c) for c in task.destination_chat_ids),
+                f"Telegram denied posting ({type(exc).__name__}).",
+                repo_name=repo.full_name,
+                bot_username=self._bot_username,
+            )
+            await self._fail_task(account.account_id, task_id, f"Missing bot chat permissions: {exc}")
+            await self._notify_repo_owner_and_admins(repo.added_by_admin_id, msg)
+
+        except PermissionError as exc:
+            msg = format_permission_fallback_html(
+                ", ".join(str(c) for c in task.destination_chat_ids),
+                str(exc),
+                repo_name=repo.full_name,
+                bot_username=self._bot_username,
+            )
+            await self._fail_task(account.account_id, task_id, str(exc))
+            await self._notify_repo_owner_and_admins(repo.added_by_admin_id, msg)
 
         except (ConnectionError, TimeoutError, OSError) as exc:
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:

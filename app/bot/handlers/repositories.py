@@ -11,6 +11,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.context import BotContext, safe_edit_or_reply
+from app.bot.permissions import check_bot_chat_permissions, format_permission_fallback_html
 from app.bot.formatters import e, format_repo_details
 from app.bot.handlers.start_menu import add_github_token_to_pool, clear_github_token_pool
 from app.bot.keyboards import back_to_menu_keyboard, confirm_keyboard, paginated_buttons
@@ -174,17 +175,16 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await safe_edit_or_reply(message, "Provide at least one chat ID.")
             return
         validated: list[int] = []
+        bot_uname = getattr(getattr(client, "me", None), "username", None)
         for cid in dict.fromkeys(chat_ids):
-            try:
-                await client.get_chat(cid)
-                validated.append(cid)
-            except Exception as exc:
+            ok, reason = await check_bot_chat_permissions(client, cid)
+            if not ok:
                 await safe_edit_or_reply(
                     message,
-                    f"❌ Cannot access chat <code>{cid}</code>: {html.escape(str(exc))}\n"
-                    "Ensure the bot is added to that group/channel with send permissions.",
+                    format_permission_fallback_html(cid, reason, bot_username=bot_uname),
                 )
                 return
+            validated.append(cid)
         repo.destination_chat_ids = validated
         await ctx.store.save_repository(repo)
         await safe_edit_or_reply(message, f"✅ Updated destination chats for <b>{html.escape(repo.full_name)}</b>.")
@@ -567,18 +567,17 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
 
             # Validate destination permissions using the bot client (which delivers the archives)
             validated: list[int] = []
+            bot_uname = getattr(getattr(client, "me", None), "username", None)
             for cid in dict.fromkeys(chat_ids):
-                try:
-                    await client.get_chat(cid)
-                    validated.append(cid)
-                except Exception as exc:
+                ok, reason = await check_bot_chat_permissions(client, cid)
+                if not ok:
                     await safe_edit_or_reply(
                         message,
-                        f"❌ Cannot access chat <code>{cid}</code>: {html.escape(str(exc))}\n"
-                        "Ensure the bot is added to the destination group/channel with send permissions and try again.",
+                        format_permission_fallback_html(cid, reason, bot_username=bot_uname),
                         reply_markup=_wizard_cancel_kb(),
                     )
                     return
+                validated.append(cid)
 
             state.data["destination_chat_ids"] = validated
             state.step = "select_interval"
