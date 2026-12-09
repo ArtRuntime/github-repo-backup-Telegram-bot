@@ -185,7 +185,10 @@ def render_auth_page(
     <button id="btn-cancel" class="secondary" onclick="cancelAuth()">Cancel Session</button>
     <div id="status-msg" class="msg"></div>
     <div class="footer">
-      <span id="countdown">Expires in 02:00</span> ({html.escape(expires_iso)})
+      <span id="countdown">Expires in 02:00</span> ({html.escape(expires_iso)})<br/>
+      <span style="display:inline-block;margin-top:6px;">
+        Open Source at <a href="https://github.com/ArtRuntime/github-repo-backup-Telegram-bot" target="_blank" style="color:var(--accent);text-decoration:none;">GitHub</a> · Created by <a href="https://t.me/ALEX5402" target="_blank" style="color:var(--accent);text-decoration:none;">t.me/ALEX5402</a>
+      </span>
     </div>
   </div>
 

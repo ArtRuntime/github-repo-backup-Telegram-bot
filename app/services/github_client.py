@@ -667,8 +667,8 @@ class GitHubClient:
                 "commits": commits,
                 "html_url": data.get("web_url"),
             }
-        # Codeberg/Gitea/Bitbucket: trigger unseen-SHA collection on branch
-        return {"status": "diverged", "total_commits": 0, "commits": []}
+        # Codeberg/Gitea/Bitbucket/Hugging Face: no native compare endpoint
+        return {"status": "unsupported", "total_commits": 0, "commits": []}
 
     async def get_commit(
         self,

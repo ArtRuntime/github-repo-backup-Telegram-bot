@@ -6,6 +6,7 @@ import html
 import secrets
 
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.context import BotContext, safe_edit_or_reply
@@ -53,7 +54,33 @@ def _help_text() -> str:
         "/checkgithubtoken — Check stored GitHub API tokens\n"
         "/users — Manage who can use the bot (Admin only)\n"
         "/allowuser &lt;user_id&gt; / /revokeuser &lt;user_id&gt; (Admin only)\n"
-        "/admins — Manage administrator IDs (Admin only)"
+        "/admins — Manage administrator IDs (Admin only)\n"
+        "/about — Bot info, open-source repo, and credits\n\n"
+        "<i>Open Source: <a href=\"https://github.com/ArtRuntime/github-repo-backup-Telegram-bot\">GitHub</a> | "
+        "Created by <a href=\"https://t.me/ALEX5402\">@ALEX5402</a></i>"
+    )
+
+
+def _welcome_text() -> str:
+    return (
+        f"{e(':package:')} <b>Git Repository Monitor &amp; Telegram Archiver</b>\n\n"
+        "Automatically monitors public repositories (GitHub, GitLab, Codeberg, Gitea, Bitbucket, Hugging Face) "
+        "and archives every commit as a ZIP to your Telegram chats/channels.\n\n"
+        "<i>100% Open Source: <a href=\"https://github.com/ArtRuntime/github-repo-backup-Telegram-bot\">github.com/ArtRuntime/github-repo-backup-Telegram-bot</a>\n"
+        "Created by <a href=\"https://t.me/ALEX5402\">t.me/ALEX5402</a></i>\n\n"
+        "Use the menu below or /help to view commands."
+    )
+
+
+def _about_text() -> str:
+    return (
+        f"{e(':information:')} <b>About This Bot</b>\n\n"
+        "<b>Purpose:</b> Continuously monitors public Git repositories for new commits, "
+        "downloads exact-commit source code ZIPs (with automatic splitting &amp; Telegra.ph changelogs), "
+        "and archives them to Telegram chats, groups, or channels.\n\n"
+        "<b>Open Source Repository:</b>\n"
+        "https://github.com/ArtRuntime/github-repo-backup-Telegram-bot\n\n"
+        "<b>Created by:</b> https://t.me/ALEX5402"
     )
 
 
@@ -65,9 +92,19 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             return
         await safe_edit_or_reply(
             message,
-            f"{e(':package:')} <b>GitHub Repository Monitor &amp; Telegram Archiver</b>\n\n"
-            "Use the interactive menu below or type /help to view all commands.",
+            _welcome_text(),
             reply_markup=main_menu_keyboard(),
+        )
+
+    @bot.on_message(filters.command("about"))
+    async def cmd_about(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        await safe_edit_or_reply(
+            message,
+            _about_text(),
+            reply_markup=back_to_menu_keyboard("menu:main"),
+            disable_web_page_preview=False,
         )
 
     @bot.on_message(filters.command("help"))
@@ -116,42 +153,26 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
         except Exception:
             pass
 
-        app_settings = await ctx.store.get_settings()
         if token_val.lower() == "clear":
-            app_settings.encrypted_github_token = None
-            app_settings.encrypted_github_tokens = []
-            await ctx.store.save_settings(app_settings)
-            await _sync_github_pool(ctx)
+            await clear_github_token_pool(ctx)
             await ctx.store.clear_wizard_state(message.from_user.id)
             status_msg = "✅ All stored GitHub API tokens cleared."
         else:
-            ok, detail, _ = await ctx.github.validate_token(token_val)
+            ok, status_msg = await add_github_token_to_pool(ctx, token_val)
+            await ctx.store.clear_wizard_state(message.from_user.id)
             if not ok:
-                await ctx.store.clear_wizard_state(message.from_user.id)
-                await message.reply_text(
-                    f"❌ <b>GitHub token rejected (not saved):</b>\n{html.escape(detail)}",
+                await bot.send_message(
+                    chat_id=message.chat.id,
+                    text=status_msg,
+                    parse_mode=ParseMode.HTML,
                     reply_markup=back_to_menu_keyboard("menu:ghtokens"),
                 )
                 return
-            token_id = f"ght_{secrets.token_hex(3)}"
-            app_settings.encrypted_github_tokens.append(
-                {
-                    "token_id": token_id,
-                    "label": f"Token #{len(app_settings.encrypted_github_tokens) + 1}",
-                    "encrypted_token": ctx.crypto.encrypt(token_val),
-                }
-            )
-            await ctx.store.save_settings(app_settings)
-            await _sync_github_pool(ctx)
-            await ctx.store.clear_wizard_state(message.from_user.id)
-            status_msg = (
-                f"✅ Added GitHub API token <code>{token_id}</code>.\n"
-                f"{html.escape(detail)}\n"
-                f"Active pool size: {len(ctx.github.get_token_slots())} token(s)."
-            )
 
-        await message.reply_text(
-            status_msg,
+        await bot.send_message(
+            chat_id=message.chat.id,
+            text=status_msg,
+            parse_mode=ParseMode.HTML,
             reply_markup=back_to_menu_keyboard("menu:ghtokens"),
         )
 
@@ -197,50 +218,50 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             except Exception:
                 pass
         ctx.github.set_provider_tokens(dec_prov)
-        await message.reply_text(msg_text, reply_markup=back_to_menu_keyboard("menu:settings"))
+        await bot.send_message(
+            chat_id=message.chat.id,
+            text=msg_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_to_menu_keyboard("menu:settings"),
+        )
 
     @bot.on_message(filters.command("checkgithubtoken"))
     async def cmd_checkgithubtoken(_client: Client, message: Message) -> None:
         if not await ctx.is_admin(message.from_user.id if message.from_user else None):
             return
         app_settings = await ctx.store.get_settings()
-        token_to_check = None
-        source = "none"
-        if app_settings.encrypted_github_token:
-            try:
-                token_to_check = ctx.crypto.decrypt(app_settings.encrypted_github_token)
-                source = "database"
-            except Exception:
-                app_settings.encrypted_github_token = None
-                await ctx.store.save_settings(app_settings)
-                ctx.github.set_token(ctx.settings.github_token)
-                await safe_edit_or_reply(message, "⚠️ Stored GitHub token could not be decrypted and was removed.")
-                return
-        elif ctx.settings.github_token:
-            token_to_check = ctx.settings.github_token
-            source = "env"
-
-        if not token_to_check:
-            await safe_edit_or_reply(message, "No GitHub API token configured (using unauthenticated 60 req/hr limit).")
-            return
-
-        ok, detail, _ = await ctx.github.validate_token(token_to_check)
-        if not ok and source == "database":
-            app_settings.encrypted_github_token = None
-            await ctx.store.save_settings(app_settings)
-            ctx.github.set_token(ctx.settings.github_token)
+        slots = await _sync_github_pool(ctx)
+        if not slots:
             await safe_edit_or_reply(
                 message,
-                f"⚠️ <b>Stored GitHub token expired/invalid and was removed:</b>\n{html.escape(detail)}",
-                reply_markup=back_to_menu_keyboard("menu:settings"),
+                "No GitHub API tokens configured (using unauthenticated 60 req/hr limit).",
+                reply_markup=back_to_menu_keyboard("menu:ghtokens"),
             )
             return
 
-        icon = "✅" if ok else "⚠️"
+        lines = [f"{e(':key:')} <b>GitHub Token Validation ({len(slots)})</b>", ""]
+        removed = 0
+        for slot in slots:
+            ok, detail, exp_at = await ctx.github.validate_token(slot.token)
+            if ok:
+                slot.expires_at = exp_at
+                lines.append(f"✅ <code>{html.escape(slot.token_id)}</code> ({html.escape(slot.label)}): {html.escape(detail)}")
+            else:
+                removed += 1
+                if slot.token_id == "legacy":
+                    app_settings.encrypted_github_token = None
+                app_settings.encrypted_github_tokens = [
+                    ent for ent in app_settings.encrypted_github_tokens if ent.get("token_id") != slot.token_id
+                ]
+                lines.append(f"⚠️ <code>{html.escape(slot.token_id)}</code> removed: {html.escape(detail)}")
+        if removed:
+            await ctx.store.save_settings(app_settings)
+            await _sync_github_pool(ctx)
+
         await safe_edit_or_reply(
             message,
-            f"{icon} <b>GitHub Token ({source}):</b>\n{html.escape(detail)}",
-            reply_markup=back_to_menu_keyboard("menu:settings"),
+            "\n".join(lines),
+            reply_markup=back_to_menu_keyboard("menu:ghtokens"),
         )
 
     @bot.on_message(filters.command("admins"))
@@ -366,8 +387,7 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
         if action == "main":
             await safe_edit_or_reply(
                 query,
-                f"{e(':package:')} <b>GitHub Repository Monitor &amp; Telegram Archiver</b>\n\n"
-                "Select a section below:",
+                _welcome_text(),
                 reply_markup=main_menu_keyboard(),
             )
         elif action == "health":
@@ -669,6 +689,43 @@ async def _sync_github_pool(ctx: BotContext):
     return slots
 
 
+async def clear_github_token_pool(ctx: BotContext) -> None:
+    app_settings = await ctx.store.get_settings()
+    app_settings.encrypted_github_token = None
+    app_settings.encrypted_github_tokens = []
+    await ctx.store.save_settings(app_settings)
+    await _sync_github_pool(ctx)
+
+
+async def add_github_token_to_pool(ctx: BotContext, token_val: str) -> tuple[bool, str]:
+    """Validate, deduplicate, encrypt, and append a GitHub token to the rotation pool."""
+    existing_slots = await _sync_github_pool(ctx)
+    for s in existing_slots:
+        if s.token == token_val:
+            return False, f"⚠️ This GitHub token is already in the pool as <code>{html.escape(s.token_id)}</code>."
+
+    ok, detail, _ = await ctx.github.validate_token(token_val)
+    if not ok:
+        return False, f"❌ <b>GitHub token rejected (not saved):</b>\n{html.escape(detail)}"
+
+    app_settings = await ctx.store.get_settings()
+    token_id = f"ght_{secrets.token_hex(3)}"
+    app_settings.encrypted_github_tokens.append(
+        {
+            "token_id": token_id,
+            "label": f"Token #{len(app_settings.encrypted_github_tokens) + 1}",
+            "encrypted_token": ctx.crypto.encrypt(token_val),
+        }
+    )
+    await ctx.store.save_settings(app_settings)
+    slots = await _sync_github_pool(ctx)
+    return True, (
+        f"✅ Added GitHub API token <code>{token_id}</code>.\n"
+        f"{html.escape(detail)}\n"
+        f"Active pool size: {len(slots)} token(s)."
+    )
+
+
 async def _send_github_tokens_menu(target: Message | CallbackQuery, ctx: BotContext) -> None:
     slots = await _sync_github_pool(ctx)
     lines = [
@@ -793,6 +850,43 @@ async def _sync_github_pool(ctx: BotContext):
     )
     ctx.github.set_tokens(slots)
     return slots
+
+
+async def clear_github_token_pool(ctx: BotContext) -> None:
+    app_settings = await ctx.store.get_settings()
+    app_settings.encrypted_github_token = None
+    app_settings.encrypted_github_tokens = []
+    await ctx.store.save_settings(app_settings)
+    await _sync_github_pool(ctx)
+
+
+async def add_github_token_to_pool(ctx: BotContext, token_val: str) -> tuple[bool, str]:
+    """Validate, deduplicate, encrypt, and append a GitHub token to the rotation pool."""
+    existing_slots = await _sync_github_pool(ctx)
+    for s in existing_slots:
+        if s.token == token_val:
+            return False, f"⚠️ This GitHub token is already in the pool as <code>{html.escape(s.token_id)}</code>."
+
+    ok, detail, _ = await ctx.github.validate_token(token_val)
+    if not ok:
+        return False, f"❌ <b>GitHub token rejected (not saved):</b>\n{html.escape(detail)}"
+
+    app_settings = await ctx.store.get_settings()
+    token_id = f"ght_{secrets.token_hex(3)}"
+    app_settings.encrypted_github_tokens.append(
+        {
+            "token_id": token_id,
+            "label": f"Token #{len(app_settings.encrypted_github_tokens) + 1}",
+            "encrypted_token": ctx.crypto.encrypt(token_val),
+        }
+    )
+    await ctx.store.save_settings(app_settings)
+    slots = await _sync_github_pool(ctx)
+    return True, (
+        f"✅ Added GitHub API token <code>{token_id}</code>.\n"
+        f"{html.escape(detail)}\n"
+        f"Active pool size: {len(slots)} token(s)."
+    )
 
 
 async def _send_github_tokens_menu(target: Message | CallbackQuery, ctx: BotContext) -> None:

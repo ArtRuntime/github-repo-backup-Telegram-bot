@@ -312,6 +312,14 @@ class MonitorService:
                 comp_status = comp.get("status")
                 if comp_status == "ahead" and comp.get("total_commits", 0) <= 250:
                     shas_to_process = [c["sha"] for c in comp.get("commits", [])]
+                elif comp_status == "unsupported":
+                    shas_to_process = await self._collect_until_sha(
+                        repo,
+                        branch,
+                        stop_sha=state.last_sha,
+                        known_shas=state.known_recent_shas,
+                        max_pages=5,
+                    )
                 elif comp_status in ("diverged", "behind"):
                     logger.warning(
                         "History rewrite/force-push detected on %s@%s (%s -> %s).",
@@ -351,6 +359,9 @@ class MonitorService:
                 state.known_recent_shas.append(sha)
 
         state.last_sha = head_sha
+        for c in reversed(commits_page[:30]):
+            if c["sha"] not in state.known_recent_shas:
+                state.known_recent_shas.append(c["sha"])
         state.known_recent_shas = state.known_recent_shas[-100:]
         state.last_commit_at = now
         await self._store.update_branch_state(repo.repo_id, branch, state)
@@ -427,6 +438,9 @@ class MonitorService:
                 state.known_recent_shas.append(sha)
 
         state.last_sha = head_sha
+        for c in reversed(commits_page[:30]):
+            if c["sha"] not in state.known_recent_shas:
+                state.known_recent_shas.append(c["sha"])
         state.known_recent_shas = state.known_recent_shas[-100:]
         state.last_commit_at = now
         await self._store.update_branch_state(repo.repo_id, branch, state)
@@ -460,9 +474,11 @@ class MonitorService:
         *,
         stop_sha: str,
         include_stop: bool = False,
+        known_shas: Optional[list[str]] = None,
         max_pages: int = 10,
     ) -> list[str]:
         shas: list[str] = []
+        known_set = set(known_shas or [])
         for page in range(1, max_pages + 1):
             items, _, _ = await self._github.list_commits(
                 repo.owner,
@@ -481,6 +497,9 @@ class MonitorService:
                 if sha == stop_sha or sha.startswith(stop_sha):
                     if include_stop:
                         shas.append(sha)
+                    found = True
+                    break
+                if sha in known_set:
                     found = True
                     break
                 shas.append(sha)

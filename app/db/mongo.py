@@ -373,3 +373,93 @@ class MongoStore:
         )
         items = [ArchiveRecord.model_validate(doc) async for doc in cursor]
         return items, total
+
+    # ------------------------------------------------------------------
+    # Storage Management & Auto-Pruning
+    # ------------------------------------------------------------------
+    async def get_db_storage_mb(self) -> float:
+        """Return total MongoDB data + index size in megabytes."""
+        stats = await self.db.command("dbStats")
+        total_bytes = float(stats.get("dataSize", 0)) + float(stats.get("indexSize", 0))
+        return total_bytes / (1024 * 1024)
+
+    async def prune_oldest_records(self, batch_size: int = 200) -> dict[str, int]:
+        """Delete oldest archive_history, commits, and finished upload_tasks while keeping recent entries."""
+        pruned = {"archive_history": 0, "commits": 0, "upload_tasks": 0}
+
+        # 1. Prune oldest archive_history (keep newest 100)
+        hist_count = await self.db["archive_history"].count_documents({})
+        if hist_count > 100:
+            to_del = min(batch_size, hist_count - 100)
+            old_docs = [
+                d["_id"]
+                async for d in self.db["archive_history"]
+                .find({}, {"_id": 1})
+                .sort("created_at", ASCENDING)
+                .limit(to_del)
+            ]
+            if old_docs:
+                res = await self.db["archive_history"].delete_many({"_id": {"$in": old_docs}})
+                pruned["archive_history"] = res.deleted_count
+
+        # 2. Prune oldest commits (keep newest 200; BranchState also tracks recent SHAs)
+        commit_count = await self.db["commits"].count_documents({})
+        if commit_count > 200:
+            to_del = min(batch_size, commit_count - 200)
+            old_docs = [
+                d["_id"]
+                async for d in self.db["commits"]
+                .find({}, {"_id": 1})
+                .sort("detected_at", ASCENDING)
+                .limit(to_del)
+            ]
+            if old_docs:
+                res = await self.db["commits"].delete_many({"_id": {"$in": old_docs}})
+                pruned["commits"] = res.deleted_count
+
+        # 3. Prune oldest finished upload_tasks (keep newest 100; never touch pending/active)
+        done_query = {
+            "status": {
+                "$in": [
+                    TaskStatus.COMPLETED.value,
+                    TaskStatus.FAILED.value,
+                    TaskStatus.CANCELLED.value,
+                ]
+            }
+        }
+        done_count = await self.db["upload_tasks"].count_documents(done_query)
+        if done_count > 100:
+            to_del = min(batch_size, done_count - 100)
+            old_docs = [
+                d["_id"]
+                async for d in self.db["upload_tasks"]
+                .find(done_query, {"_id": 1})
+                .sort("created_at", ASCENDING)
+                .limit(to_del)
+            ]
+            if old_docs:
+                res = await self.db["upload_tasks"].delete_many({"_id": {"$in": old_docs}})
+                pruned["upload_tasks"] = res.deleted_count
+
+        return pruned
+
+    async def ensure_storage_headroom(self, max_db_mb: float = 450.0) -> int:
+        """Prune oldest records automatically if MongoDB usage exceeds `max_db_mb`."""
+        total_deleted = 0
+        for _ in range(10):
+            used_mb = await self.get_db_storage_mb()
+            if used_mb <= max_db_mb:
+                break
+            logger.warning(
+                "MongoDB usage (%.1f MB) exceeds limit (%.1f MB); auto-pruning oldest records...",
+                used_mb,
+                max_db_mb,
+            )
+            counts = await self.prune_oldest_records(batch_size=300)
+            batch_deleted = sum(counts.values())
+            total_deleted += batch_deleted
+            if batch_deleted == 0:
+                break
+        if total_deleted:
+            logger.info("Auto-pruned %d old MongoDB record(s) to free space.", total_deleted)
+        return total_deleted

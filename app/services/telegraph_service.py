@@ -75,7 +75,7 @@ class TelegraphService:
             f"<b>Committer:</b> {esc(commit.committer_name)}<br/>"
             f"<b>Changes:</b> {commit.changed_files_count} files "
             f"(+{commit.additions} / -{commit.deletions})</p>",
-            f"<p><a href=\"{esc(commit.commit_url)}\">View Commit on GitHub</a></p>",
+            f"<p><a href=\"{esc(commit.commit_url)}\">View Commit</a></p>",
         ]
         if commit.compare_url:
             parts.append(f"<p><a href=\"{esc(commit.compare_url)}\">View Comparison Diff</a></p>")

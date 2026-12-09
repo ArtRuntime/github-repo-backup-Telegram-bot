@@ -1,6 +1,7 @@
 start - Open the main control menu
 menu - Open the main control menu
 help - Show all available commands
+about - Show bot purpose, source repo, and credits
 health - View system health, disk, and rate limits
 settings - Manage global application settings
 users - Manage allowed bot users and admins

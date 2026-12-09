@@ -7,10 +7,12 @@ import secrets
 from typing import Any, Optional
 
 from pyrogram import Client, filters
+from pyrogram.enums import ParseMode
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.context import BotContext, safe_edit_or_reply
 from app.bot.formatters import e, format_repo_details
+from app.bot.handlers.start_menu import add_github_token_to_pool, clear_github_token_pool
 from app.bot.keyboards import back_to_menu_keyboard, confirm_keyboard, paginated_buttons
 from app.models.account import AccountStatus
 from app.models.repository import (
@@ -21,7 +23,7 @@ from app.models.repository import (
     parse_repo_input,
 )
 from app.models.settings import WizardState
-from app.services.github_client import GitHubError, GitHubNotFoundError, build_token_slots
+from app.services.github_client import GitHubError, GitHubNotFoundError
 
 
 def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
@@ -312,9 +314,25 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             return
 
         await query.answer()
-        if action.startswith("branch_toggle:"):
-            branch = action.split(":", 1)[1]
+        if action.startswith("branch_idx:"):
+            try:
+                idx = int(action.split(":", 1)[1])
+                avail = state.data.get("available_branches", [])
+                branch = avail[idx]
+            except (ValueError, IndexError):
+                return
             selected: list[str] = state.data.get("selected_branches", [])
+            if branch in selected:
+                selected.remove(branch)
+            else:
+                selected.append(branch)
+            state.data["selected_branches"] = selected
+            await ctx.store.save_wizard_state(state)
+            await _render_branch_step(query, state)
+
+        elif action.startswith("branch_toggle:"):
+            branch = action.split(":", 1)[1]
+            selected = state.data.get("selected_branches", [])
             if branch in selected:
                 selected.remove(branch)
             else:
@@ -451,58 +469,23 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 await message.delete()
             except Exception:
                 pass
-            app_settings = await ctx.store.get_settings()
             if token_val.lower() == "clear":
-                app_settings.encrypted_github_token = None
-                app_settings.encrypted_github_tokens = []
-                await ctx.store.save_settings(app_settings)
-                slots = build_token_slots(
-                    encrypted_tokens=[],
-                    legacy_encrypted_token=None,
-                    env_token=ctx.settings.github_token,
-                    decrypt_fn=ctx.crypto.decrypt,
-                )
-                ctx.github.set_tokens(slots)
+                await clear_github_token_pool(ctx)
                 await ctx.store.clear_wizard_state(message.from_user.id)
-                await safe_edit_or_reply(
-                    message,
-                    "✅ All stored GitHub API tokens cleared.",
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text="✅ All stored GitHub API tokens cleared.",
+                    parse_mode=ParseMode.HTML,
                     reply_markup=back_to_menu_keyboard("menu:ghtokens"),
                 )
                 return
 
-            ok, detail, _ = await ctx.github.validate_token(token_val)
-            if not ok:
-                await ctx.store.clear_wizard_state(message.from_user.id)
-                await safe_edit_or_reply(
-                    message,
-                    f"❌ <b>GitHub token rejected (not saved):</b>\n{html.escape(detail)}",
-                    reply_markup=back_to_menu_keyboard("menu:ghtokens"),
-                )
-                return
-
-            token_id = f"ght_{secrets.token_hex(3)}"
-            app_settings.encrypted_github_tokens.append(
-                {
-                    "token_id": token_id,
-                    "label": f"Token #{len(app_settings.encrypted_github_tokens) + 1}",
-                    "encrypted_token": ctx.crypto.encrypt(token_val),
-                }
-            )
-            await ctx.store.save_settings(app_settings)
-            slots = build_token_slots(
-                encrypted_tokens=app_settings.encrypted_github_tokens,
-                legacy_encrypted_token=app_settings.encrypted_github_token,
-                env_token=ctx.settings.github_token,
-                decrypt_fn=ctx.crypto.decrypt,
-            )
-            ctx.github.set_tokens(slots)
+            ok, status_msg = await add_github_token_to_pool(ctx, token_val)
             await ctx.store.clear_wizard_state(message.from_user.id)
-            await safe_edit_or_reply(
-                message,
-                f"✅ Added GitHub API token <code>{token_id}</code>.\n"
-                f"{html.escape(detail)}\n"
-                f"Active pool size: {len(slots)} token(s).",
+            await client.send_message(
+                chat_id=message.chat.id,
+                text=status_msg,
+                parse_mode=ParseMode.HTML,
                 reply_markup=back_to_menu_keyboard("menu:ghtokens"),
             )
             return
@@ -666,9 +649,9 @@ async def _render_branch_step(target: Message | CallbackQuery, state: WizardStat
     branches = state.data.get("available_branches", [])
     selected = set(state.data.get("selected_branches", []))
     rows: list[list[InlineKeyboardButton]] = []
-    for b in branches[:12]:
+    for idx, b in enumerate(branches[:12]):
         mark = "✅" if b in selected else "⬜"
-        rows.append([InlineKeyboardButton(f"{mark} {b}", callback_data=f"wizard:addrepo:branch_toggle:{b}")])
+        rows.append([InlineKeyboardButton(f"{mark} {b}", callback_data=f"wizard:addrepo:branch_idx:{idx}")])
     rows.append([InlineKeyboardButton("Continue ▶", callback_data="wizard:addrepo:branches_done")])
     rows.append([InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")])
 

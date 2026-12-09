@@ -22,6 +22,7 @@ class AppSettings(BaseModel):
     default_monitoring_interval_seconds: int = Field(default=60, ge=15, le=86400)
     max_concurrent_downloads: int = Field(default=3, ge=1, le=10)
     min_free_disk_mb: int = Field(default=512, ge=50, le=50000)
+    max_mongo_storage_mb: int = Field(default=450, ge=50, le=50000)
     default_account_concurrency: int = Field(default=2, ge=1, le=10)
     fallback_account_id: Optional[str] = Field(default=None)
 

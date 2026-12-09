@@ -93,3 +93,9 @@ python -m app.main
 - `/history [repo_id]` — Browse past uploads
 - `/githubtokens`, `/setgithubtoken <token|clear>`, `/checkgithubtoken` — Manage GitHub token pool
 - `/setprovidertoken <provider> <token|clear>` — Set tokens for `huggingface`, `gitlab`, `codeberg`, `gitea`, or `bitbucket`
+- `/about` — Bot info and credits
+
+## Credits & Source
+
+- **Source Code:** https://github.com/ArtRuntime/github-repo-backup-Telegram-bot
+- **Created by:** [t.me/ALEX5402](https://t.me/ALEX5402)

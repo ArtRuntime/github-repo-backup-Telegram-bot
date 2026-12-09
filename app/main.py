@@ -77,6 +77,7 @@ def build_application():
         services_started = False
         db_connected = False
         last_gh_check: Optional[datetime] = None
+        last_storage_check: Optional[datetime] = None
 
         async def _handle_invalid_github_token(token_id: str, reason: str) -> None:
             logger.warning("Removing invalid/expired GitHub token %s: %s", token_id, reason)
@@ -113,7 +114,7 @@ def build_application():
         github.set_token_invalid_callback(_handle_invalid_github_token)
 
         async def _bootstrap_and_supervise() -> None:
-            nonlocal bot, services_started, db_connected, last_gh_check
+            nonlocal bot, services_started, db_connected, last_gh_check, last_storage_check
             backoff = 2
             while not stop_supervisor and not services_started:
                 try:
@@ -242,6 +243,13 @@ def build_application():
                         await monitor.start()
                     await account_manager.ensure_workers_healthy()
                     now_utc = datetime.now(timezone.utc)
+                    if last_storage_check is None or (now_utc - last_storage_check).total_seconds() >= 300:
+                        last_storage_check = now_utc
+                        try:
+                            s = await store.get_settings()
+                            await store.ensure_storage_headroom(float(s.max_mongo_storage_mb))
+                        except Exception as exc:
+                            logger.warning("MongoDB storage check failed: %s", exc)
                     slots = github.get_token_slots()
                     if slots and (
                         any(s.expires_at and s.expires_at <= now_utc for s in slots)
