@@ -1,0 +1,40 @@
+start - Open the main control menu
+menu - Open the main control menu
+help - Show all available commands
+health - View system health, disk, and rate limits
+settings - Manage global application settings
+users - Manage allowed bot users and admins
+allowuser - Grant bot access to a user ID
+revokeuser - Revoke bot access from a user ID
+admins - Add or remove administrator IDs
+addrepo - Start interactive repository setup wizard
+repos - List all monitored repositories
+repoinfo - View details for a repository
+editrepo - Edit settings for a repository
+pauserepo - Pause monitoring for a repository
+resumerepo - Resume monitoring for a repository
+removerepo - Remove a repository from monitoring
+setbranch - Set monitored branches for a repository
+setinterval - Set polling interval in seconds
+setchat - Set destination Telegram chat IDs
+setrepoaccount - Assign an upload account to a repository
+sync - Check repositories for new commits now
+archive - Manually archive a specific commit SHA
+history - View archive upload history
+adduseraccount - Connect a Telegram user account via web login
+useraccounts - List connected Telegram user accounts
+accountstatus - View account status and upload statistics
+checkaccount - Verify if an account session is valid
+validateaccount - Verify if an account session is valid
+pauseuseraccount - Pause uploads for a user account
+resumeuseraccount - Resume uploads for a user account
+setdefaultaccount - Set the default uploading user account
+reauthaccount - Reauthenticate an expired user account
+loginuseraccount - Login or reauthenticate a user account
+logoutuseraccount - Log out a user account session
+removeuseraccount - Disconnect and delete a user account
+githubtokens - Manage multiple GitHub API tokens
+setgithubtoken - Add a GitHub token or clear all
+setghtoken - Add a GitHub token or clear all
+checkgithubtoken - Validate stored GitHub API tokens
+setprovidertoken - Set API token for Hugging Face, GitLab, Codeberg, Gitea, or Bitbucket
