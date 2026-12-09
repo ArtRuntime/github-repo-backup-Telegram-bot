@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from pydantic import Field, field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,7 +24,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
-    bot_token: str = Field(..., description="Telegram Bot Token from @BotFather")
+    bot_token: str = Field(
+        ...,
+        validation_alias=AliasChoices("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "bot_token", "telegram_bot_token"),
+        description="Telegram Bot Token from @BotFather (BOT_TOKEN or TELEGRAM_BOT_TOKEN)",
+    )
     telegram_api_id: int = Field(..., description="Telegram API ID from my.telegram.org")
     telegram_api_hash: str = Field(..., description="Telegram API Hash from my.telegram.org")
 
