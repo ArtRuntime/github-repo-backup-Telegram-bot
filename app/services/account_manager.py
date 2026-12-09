@@ -1326,10 +1326,25 @@ class AccountManager:
 
             settings = await self._store.get_settings()
 
+            storage_wait_notified = False
+
             async def _on_storage_wait(free_mb: float, req_mb: float) -> None:
+                nonlocal storage_wait_notified
                 runtime.active_tasks[task_id] = (
                     f"Waiting for storage ({free_mb:.0f} MB free < {req_mb:.0f} MB req)"
                 )
+                if not storage_wait_notified:
+                    storage_wait_notified = True
+                    try:
+                        await self._notify_repo_owner_and_admins(
+                            repo.added_by_admin_id,
+                            f"⏳ <b>Download Paused (Low Storage)</b>\n\n"
+                            f"• <b>Repository:</b> {html.escape(repo.full_name)} (<code>{html.escape(task.short_sha)}</code>)\n"
+                            f"• <b>Available:</b> {free_mb:.1f} MB free (&lt; {req_mb:.1f} MB required)\n"
+                            f"• <b>Action:</b> Waiting automatically for disk space to free up.",
+                        )
+                    except Exception:
+                        pass
 
             await self._archiver.wait_for_available_storage(
                 settings.min_free_disk_mb,
@@ -1590,11 +1605,14 @@ class AccountManager:
         except (InsufficientStorageError, ArchiveValidationError) as exc:
             err_msg = f"Storage/Archive error: {exc}"
             await self._fail_task(account.account_id, task_id, err_msg)
-            await self.notify_all_admins(
-                f"⚠️ <b>Archive Failed (Insufficient Storage / Invalid Archive)</b>\n\n"
-                f"• <b>Repository:</b> {html.escape(repo.full_name)} (<code>{html.escape(task.short_sha)}</code>)\n"
-                f"• <b>Error:</b> {html.escape(str(exc))}\n"
-                f"• <b>Cleanup:</b> All temporary files have been removed."
+            await self._notify_repo_owner_and_admins(
+                repo.added_by_admin_id,
+                self._format_task_failure_html(
+                    repo.full_name,
+                    task.short_sha,
+                    "Archive Failed (Insufficient Storage / Invalid Archive)",
+                    str(exc),
+                ),
             )
 
         except (ChatWriteForbidden, ChatAdminRequired, RightForbidden, UserBannedInChannel) as exc:
@@ -1621,10 +1639,14 @@ class AccountManager:
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 err_msg = "Insufficient disk space during processing; all temporary files cleaned up."
                 await self._fail_task(account.account_id, task_id, err_msg)
-                await self.notify_all_admins(
-                    f"⚠️ <b>Archive Failed (Disk Full)</b>\n\n"
-                    f"• <b>Repository:</b> {html.escape(repo.full_name)} (<code>{html.escape(task.short_sha)}</code>)\n"
-                    f"• <b>Cleanup:</b> All temporary files have been removed."
+                await self._notify_repo_owner_and_admins(
+                    repo.added_by_admin_id,
+                    self._format_task_failure_html(
+                        repo.full_name,
+                        task.short_sha,
+                        "Archive Failed (Disk Full)",
+                        err_msg,
+                    ),
                 )
                 return
             # Optional authorized fallback account for ordinary connection failures ONLY
@@ -1657,12 +1679,39 @@ class AccountManager:
                     await self.enqueue_task(updated_task)
             else:
                 await self._fail_task(account.account_id, task_id, str(exc))
+                await self._notify_repo_owner_and_admins(
+                    repo.added_by_admin_id,
+                    self._format_task_failure_html(
+                        repo.full_name,
+                        task.short_sha,
+                        "Download / Upload Failed (Network or I/O Error)",
+                        str(exc),
+                    ),
+                )
 
         except Exception as exc:
             await self._fail_task(account.account_id, task_id, str(exc))
+            await self._notify_repo_owner_and_admins(
+                repo.added_by_admin_id,
+                self._format_task_failure_html(
+                    repo.full_name,
+                    task.short_sha,
+                    "Download / Archive Failed",
+                    f"{type(exc).__name__}: {exc}",
+                ),
+            )
         finally:
             await self._archiver.cleanup_task_dir(task_id)
             gc.collect()
+
+    @staticmethod
+    def _format_task_failure_html(repo_full_name: str, short_sha: str, title: str, reason: str) -> str:
+        return (
+            f"⚠️ <b>{html.escape(title)}</b>\n\n"
+            f"• <b>Repository:</b> {html.escape(repo_full_name)} (<code>{html.escape(short_sha)}</code>)\n"
+            f"• <b>Reason:</b> {html.escape(reason[:400])}\n"
+            f"• <b>Cleanup:</b> All temporary files have been removed."
+        )
 
     async def _fail_task(self, account_id: str, task_id: str, error: str) -> None:
         logger.error("Task %s failed on %s: %s", task_id, account_id, error)
