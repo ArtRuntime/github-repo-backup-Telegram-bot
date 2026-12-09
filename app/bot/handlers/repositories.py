@@ -1,0 +1,933 @@
+"""Repository management commands, inline callbacks, and /addrepo wizard."""
+
+from __future__ import annotations
+
+import html
+import secrets
+from typing import Any, Optional
+
+from pyrogram import Client, filters
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from app.bot.context import BotContext, safe_edit_or_reply
+from app.bot.formatters import e, format_repo_details
+from app.bot.keyboards import back_to_menu_keyboard, confirm_keyboard, paginated_buttons
+from app.models.account import AccountStatus
+from app.models.repository import (
+    ArchiveSettings,
+    GitProvider,
+    InitialSyncMode,
+    RepositoryConfig,
+    parse_repo_input,
+)
+from app.models.settings import WizardState
+from app.services.github_client import GitHubError, GitHubNotFoundError, build_token_slots
+
+
+def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
+    @bot.on_message(filters.command("addrepo"))
+    async def cmd_addrepo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        await _start_addrepo_wizard(message, ctx, message.from_user.id, message.chat.id)
+
+    @bot.on_message(filters.command("repos"))
+    async def cmd_repos(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        await _send_repos_list(message, ctx, page=0)
+
+    @bot.on_message(filters.command("repoinfo"))
+    async def cmd_repoinfo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            await safe_edit_or_reply(message, "Usage: <code>/repoinfo &lt;repo_id&gt;</code>")
+            return
+        await _send_repo_detail(message, ctx, parts[1].strip())
+
+    @bot.on_message(filters.command("pauserepo"))
+    async def cmd_pauserepo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            await safe_edit_or_reply(message, "Usage: <code>/pauserepo &lt;repo_id&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        repo.enabled = False
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(message, f"{e(':pause_button:')} Paused <b>{html.escape(repo.full_name)}</b>.")
+
+    @bot.on_message(filters.command("resumerepo"))
+    async def cmd_resumerepo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            await safe_edit_or_reply(message, "Usage: <code>/resumerepo &lt;repo_id&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        repo.enabled = True
+        repo.unavailable_reason = None
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(message, f"{e(':play_button:')} Resumed <b>{html.escape(repo.full_name)}</b>.")
+
+    @bot.on_message(filters.command("removerepo"))
+    async def cmd_removerepo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            await safe_edit_or_reply(message, "Usage: <code>/removerepo &lt;repo_id&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        await safe_edit_or_reply(
+            message,
+            f"{e(':warning:')} Remove repository <b>{html.escape(repo.full_name)}</b>?",
+            reply_markup=confirm_keyboard(f"repo:remove_confirm:{repo.repo_id}", f"repo:view:{repo.repo_id}"),
+        )
+
+    @bot.on_message(filters.command("editrepo"))
+    async def cmd_editrepo(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=1)
+        if len(parts) < 2:
+            await safe_edit_or_reply(message, "Usage: <code>/editrepo &lt;repo_id&gt;</code>")
+            return
+        await _send_repo_edit_menu(message, ctx, parts[1].strip())
+
+    @bot.on_message(filters.command("setbranch"))
+    async def cmd_setbranch(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=2)
+        if len(parts) < 3:
+            await safe_edit_or_reply(message, "Usage: <code>/setbranch &lt;repo_id&gt; &lt;branch1,branch2&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        branches = [b.strip() for b in parts[2].split(",") if b.strip()]
+        if not branches:
+            await safe_edit_or_reply(message, "Provide at least one branch name.")
+            return
+        repo.monitored_branches = list(dict.fromkeys(branches))
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(message, f"✅ Updated branches for <b>{html.escape(repo.full_name)}</b>.")
+
+    @bot.on_message(filters.command("setinterval"))
+    async def cmd_setinterval(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split()
+        if len(parts) < 3:
+            await safe_edit_or_reply(message, "Usage: <code>/setinterval &lt;repo_id&gt; &lt;seconds&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        try:
+            sec = int(parts[2])
+            if not (15 <= sec <= 86400):
+                raise ValueError
+        except ValueError:
+            await safe_edit_or_reply(message, "Interval must be between 15 and 86400 seconds.")
+            return
+        repo.monitoring_interval_seconds = sec
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(message, f"✅ Interval set to {sec}s for <b>{html.escape(repo.full_name)}</b>.")
+
+    @bot.on_message(filters.command("setchat"))
+    async def cmd_setchat(client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split(maxsplit=2)
+        if len(parts) < 3:
+            await safe_edit_or_reply(message, "Usage: <code>/setchat &lt;repo_id&gt; &lt;chat_id1,chat_id2&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        if not repo:
+            await safe_edit_or_reply(message, "Repository not found.")
+            return
+        try:
+            chat_ids = [int(c.strip()) for c in parts[2].split(",") if c.strip()]
+        except ValueError:
+            await safe_edit_or_reply(message, "Chat IDs must be numeric integers (e.g., -1001234567890).")
+            return
+        if not chat_ids:
+            await safe_edit_or_reply(message, "Provide at least one chat ID.")
+            return
+        validated: list[int] = []
+        for cid in dict.fromkeys(chat_ids):
+            try:
+                await client.get_chat(cid)
+                validated.append(cid)
+            except Exception as exc:
+                await safe_edit_or_reply(
+                    message,
+                    f"❌ Cannot access chat <code>{cid}</code>: {html.escape(str(exc))}\n"
+                    "Ensure the bot is added to that group/channel with send permissions.",
+                )
+                return
+        repo.destination_chat_ids = validated
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(message, f"✅ Updated destination chats for <b>{html.escape(repo.full_name)}</b>.")
+
+    @bot.on_message(filters.command("setrepoaccount"))
+    async def cmd_setrepoaccount(_client: Client, message: Message) -> None:
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+            return
+        parts = message.text.split()
+        if len(parts) < 3:
+            await safe_edit_or_reply(message, "Usage: <code>/setrepoaccount &lt;repo_id&gt; &lt;account_id&gt;</code>")
+            return
+        repo = await ctx.store.get_repository(parts[1].strip())
+        acc = await ctx.store.get_account(parts[2].strip())
+        if not repo or not acc:
+            await safe_edit_or_reply(message, "Repository or account not found.")
+            return
+        repo.assigned_account_id = acc.account_id
+        await ctx.store.save_repository(repo)
+        await safe_edit_or_reply(
+            message,
+            f"✅ Assigned account <code>{acc.account_id}</code> to <b>{html.escape(repo.full_name)}</b>.",
+        )
+
+    @bot.on_callback_query(filters.regex(r"^menu:repos:(\d+)$"))
+    async def cb_repos_list(_client: Client, query: CallbackQuery) -> None:
+        if not await ctx.is_authorized(query.from_user.id):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        page = int(query.data.split(":")[2])
+        await query.answer()
+        await _send_repos_list(query, ctx, page=page)
+
+    @bot.on_callback_query(filters.regex(r"^repo:(.+)$"))
+    async def cb_repo_action(_client: Client, query: CallbackQuery) -> None:
+        if not await ctx.is_authorized(query.from_user.id):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        parts = query.data.split(":")
+        action = parts[1]
+        repo_id = parts[2] if len(parts) > 2 else ""
+        repo = await ctx.store.get_repository(repo_id)
+
+        if not repo and action != "remove_confirm":
+            await query.answer("Repository not found.", show_alert=True)
+            return
+
+        if action == "view":
+            await query.answer()
+            await _send_repo_detail(query, ctx, repo_id)
+        elif action == "toggle" and repo:
+            repo.enabled = not repo.enabled
+            if repo.enabled:
+                repo.unavailable_reason = None
+            await ctx.store.save_repository(repo)
+            await query.answer("Enabled" if repo.enabled else "Paused")
+            await _send_repo_detail(query, ctx, repo_id)
+        elif action == "sync" and repo:
+            await query.answer("Checking for new commits...")
+            queued = await ctx.monitor.sync_repository(repo_id)
+            await safe_edit_or_reply(
+                query,
+                f"{e(':arrows_counterclockwise:')} Synced <b>{html.escape(repo.full_name)}</b>: "
+                f"{queued} new commit(s) queued.",
+                reply_markup=back_to_menu_keyboard(f"repo:view:{repo_id}"),
+            )
+        elif action == "edit" and repo:
+            await query.answer()
+            await _send_repo_edit_menu(query, ctx, repo_id)
+        elif action == "toggle_telegraph" and repo:
+            repo.archive_settings.publish_telegraph = not repo.archive_settings.publish_telegraph
+            await ctx.store.save_repository(repo)
+            await query.answer("Telegraph toggled.")
+            await _send_repo_edit_menu(query, ctx, repo_id)
+        elif action == "toggle_notify" and repo:
+            repo.archive_settings.notify_on_upload = not repo.archive_settings.notify_on_upload
+            await ctx.store.save_repository(repo)
+            await query.answer("Notifications toggled.")
+            await _send_repo_edit_menu(query, ctx, repo_id)
+        elif action == "cycle_interval" and repo:
+            opts = [30, 60, 120, 300, 600, 1800]
+            cur = repo.monitoring_interval_seconds
+            repo.monitoring_interval_seconds = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else 60
+            await ctx.store.save_repository(repo)
+            await query.answer(f"Interval: {repo.monitoring_interval_seconds}s")
+            await _send_repo_edit_menu(query, ctx, repo_id)
+        elif action == "remove" and repo:
+            await query.answer()
+            await safe_edit_or_reply(
+                query,
+                f"{e(':warning:')} Remove <b>{html.escape(repo.full_name)}</b>?",
+                reply_markup=confirm_keyboard(f"repo:remove_confirm:{repo_id}", f"repo:view:{repo_id}"),
+            )
+        elif action == "remove_confirm":
+            await ctx.store.delete_repository(repo_id)
+            await query.answer("Repository removed.")
+            await _send_repos_list(query, ctx, page=0)
+
+    # ------------------------------------------------------------------
+    # Interactive /addrepo Wizard Callbacks
+    # ------------------------------------------------------------------
+    @bot.on_callback_query(filters.regex(r"^wizard:addrepo:(.+)$"))
+    async def cb_addrepo_wizard(client: Client, query: CallbackQuery) -> None:
+        if not await ctx.is_authorized(query.from_user.id):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        user_id = query.from_user.id
+        action = query.data.split(":", 2)[2]
+
+        if action == "start":
+            await query.answer()
+            await _start_addrepo_wizard(query, ctx, user_id, query.message.chat.id)
+            return
+        if action == "cancel":
+            await ctx.store.clear_wizard_state(user_id)
+            await query.answer("Wizard cancelled.")
+            await safe_edit_or_reply(
+                query,
+                "Repository registration cancelled.",
+                reply_markup=back_to_menu_keyboard("menu:repos:0"),
+            )
+            return
+
+        state = await ctx.store.get_wizard_state(user_id)
+        if not state or state.wizard_type != "addrepo":
+            await query.answer("Wizard session expired. Start again with /addrepo.", show_alert=True)
+            return
+
+        await query.answer()
+        if action.startswith("branch_toggle:"):
+            branch = action.split(":", 1)[1]
+            selected: list[str] = state.data.get("selected_branches", [])
+            if branch in selected:
+                selected.remove(branch)
+            else:
+                selected.append(branch)
+            state.data["selected_branches"] = selected
+            await ctx.store.save_wizard_state(state)
+            await _render_branch_step(query, state)
+
+        elif action == "branches_done":
+            if not state.data.get("selected_branches"):
+                state.data["selected_branches"] = [state.data["default_branch"]]
+            state.step = "select_account"
+            await ctx.store.save_wizard_state(state)
+            await _render_account_step(query, ctx, state)
+
+        elif action.startswith("account:"):
+            acc_id = action.split(":", 1)[1]
+            state.data["assigned_account_id"] = None if acc_id == "default" else acc_id
+            state.step = "enter_chats"
+            await ctx.store.save_wizard_state(state)
+            await safe_edit_or_reply(
+                query,
+                f"{e(':speech_balloon:')} <b>Step 6/13 — Destination Chats</b>\n\n"
+                "Send one or more Telegram chat/channel IDs separated by commas\n"
+                "(e.g., <code>-1001234567890</code> or <code>-100111,-100222</code>):",
+                reply_markup=_wizard_cancel_kb("wizard:addrepo:back_to_account"),
+            )
+
+        elif action == "back_to_account":
+            state.step = "select_account"
+            await ctx.store.save_wizard_state(state)
+            await _render_account_step(query, ctx, state)
+
+        elif action.startswith("interval:"):
+            sec = int(action.split(":", 1)[1])
+            state.data["interval_seconds"] = sec
+            state.step = "select_sync_mode"
+            await ctx.store.save_wizard_state(state)
+            await _render_sync_mode_step(query)
+
+        elif action.startswith("sync_mode:"):
+            mode = action.split(":", 1)[1]
+            state.data["initial_sync_mode"] = mode
+            if mode in (InitialSyncMode.LATEST.value, InitialSyncMode.FUTURE_ONLY.value):
+                state.data["initial_sync_value"] = None
+                state.step = "archive_options"
+                await ctx.store.save_wizard_state(state)
+                await _render_archive_options_step(query, state)
+            else:
+                state.step = "enter_sync_value"
+                await ctx.store.save_wizard_state(state)
+                prompt_map = {
+                    InitialSyncMode.LAST_N.value: "Enter the number of recent commits to archive (e.g. <code>5</code>):",
+                    InitialSyncMode.SINCE_SHA.value: "Enter the starting commit SHA:",
+                    InitialSyncMode.SINCE_DATE.value: "Enter the starting date (ISO format, e.g. <code>2026-12-01</code>):",
+                }
+                await safe_edit_or_reply(
+                    query,
+                    f"{e(':hourglass_flowing_sand:')} <b>Initial Sync Parameter</b>\n\n{prompt_map[mode]}",
+                    reply_markup=_wizard_cancel_kb(),
+                )
+
+        elif action == "toggle_telegraph":
+            state.data["publish_telegraph"] = not state.data.get("publish_telegraph", True)
+            await ctx.store.save_wizard_state(state)
+            await _render_archive_options_step(query, state)
+
+        elif action == "toggle_notify":
+            state.data["notify_on_upload"] = not state.data.get("notify_on_upload", True)
+            await ctx.store.save_wizard_state(state)
+            await _render_archive_options_step(query, state)
+
+        elif action == "to_summary":
+            state.step = "summary"
+            await ctx.store.save_wizard_state(state)
+            await _render_summary_step(query, state)
+
+        elif action == "confirm_save":
+            await _finalize_addrepo(client, query, ctx, state)
+
+    # ------------------------------------------------------------------
+    # Shared Text Input Router for Active Wizards
+    # ------------------------------------------------------------------
+    @bot.on_message(filters.text & ~filters.command([]), group=1)
+    async def handle_wizard_text(client: Client, message: Message) -> None:
+        if not message.from_user or not await ctx.is_authorized(message.from_user.id):
+            return
+        if message.text and message.text.startswith("/"):
+            return
+
+        state = await ctx.store.get_wizard_state(message.from_user.id)
+        if not state:
+            return
+
+        if state.wizard_type == "access" and state.step in ("awaiting_allow_user_id", "awaiting_add_admin_id"):
+            if not await ctx.is_admin(message.from_user.id):
+                await ctx.store.clear_wizard_state(message.from_user.id)
+                return
+            target_id: int | None = None
+            if message.forward_from:
+                target_id = message.forward_from.id
+            else:
+                try:
+                    target_id = int(message.text.strip())
+                except ValueError:
+                    await safe_edit_or_reply(
+                        message,
+                        "❌ Send a valid numeric Telegram user ID (or forward a message from that user):",
+                        reply_markup=back_to_menu_keyboard("menu:users"),
+                    )
+                    return
+            app_settings = await ctx.store.get_settings()
+            if state.step == "awaiting_add_admin_id":
+                if target_id not in app_settings.admin_user_ids:
+                    app_settings.admin_user_ids.append(target_id)
+                app_settings.allowed_user_ids = [u for u in app_settings.allowed_user_ids if u != target_id]
+                role_msg = f"✅ Added administrator <code>{target_id}</code>."
+            else:
+                if target_id not in app_settings.allowed_user_ids and target_id not in app_settings.admin_user_ids:
+                    app_settings.allowed_user_ids.append(target_id)
+                role_msg = f"✅ Granted bot access to user <code>{target_id}</code>."
+            await ctx.store.save_settings(app_settings)
+            await ctx.store.clear_wizard_state(message.from_user.id)
+            await safe_edit_or_reply(
+                message,
+                role_msg,
+                reply_markup=back_to_menu_keyboard("menu:users"),
+            )
+            return
+
+        if state.wizard_type == "settings" and state.step == "awaiting_github_token":
+            token_val = message.text.strip()
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            app_settings = await ctx.store.get_settings()
+            if token_val.lower() == "clear":
+                app_settings.encrypted_github_token = None
+                app_settings.encrypted_github_tokens = []
+                await ctx.store.save_settings(app_settings)
+                slots = build_token_slots(
+                    encrypted_tokens=[],
+                    legacy_encrypted_token=None,
+                    env_token=ctx.settings.github_token,
+                    decrypt_fn=ctx.crypto.decrypt,
+                )
+                ctx.github.set_tokens(slots)
+                await ctx.store.clear_wizard_state(message.from_user.id)
+                await safe_edit_or_reply(
+                    message,
+                    "✅ All stored GitHub API tokens cleared.",
+                    reply_markup=back_to_menu_keyboard("menu:ghtokens"),
+                )
+                return
+
+            ok, detail, _ = await ctx.github.validate_token(token_val)
+            if not ok:
+                await ctx.store.clear_wizard_state(message.from_user.id)
+                await safe_edit_or_reply(
+                    message,
+                    f"❌ <b>GitHub token rejected (not saved):</b>\n{html.escape(detail)}",
+                    reply_markup=back_to_menu_keyboard("menu:ghtokens"),
+                )
+                return
+
+            token_id = f"ght_{secrets.token_hex(3)}"
+            app_settings.encrypted_github_tokens.append(
+                {
+                    "token_id": token_id,
+                    "label": f"Token #{len(app_settings.encrypted_github_tokens) + 1}",
+                    "encrypted_token": ctx.crypto.encrypt(token_val),
+                }
+            )
+            await ctx.store.save_settings(app_settings)
+            slots = build_token_slots(
+                encrypted_tokens=app_settings.encrypted_github_tokens,
+                legacy_encrypted_token=app_settings.encrypted_github_token,
+                env_token=ctx.settings.github_token,
+                decrypt_fn=ctx.crypto.decrypt,
+            )
+            ctx.github.set_tokens(slots)
+            await ctx.store.clear_wizard_state(message.from_user.id)
+            await safe_edit_or_reply(
+                message,
+                f"✅ Added GitHub API token <code>{token_id}</code>.\n"
+                f"{html.escape(detail)}\n"
+                f"Active pool size: {len(slots)} token(s).",
+                reply_markup=back_to_menu_keyboard("menu:ghtokens"),
+            )
+            return
+
+        if state.wizard_type != "addrepo":
+            return
+
+        if state.step == "enter_url":
+            try:
+                provider, host_url, owner, repo_name = parse_repo_input(message.text)
+                meta = await ctx.github.get_repository(
+                    owner, repo_name, provider=provider.value, host_url=host_url
+                )
+                branches = await ctx.github.list_branches(
+                    meta["owner"]["login"],
+                    meta["name"],
+                    provider=provider.value,
+                    host_url=host_url,
+                )
+            except ValueError as exc:
+                await safe_edit_or_reply(message, f"❌ {exc}", reply_markup=_wizard_cancel_kb())
+                return
+            except GitHubNotFoundError:
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Repository not found or is private. Please enter a valid public repository:",
+                    reply_markup=_wizard_cancel_kb(),
+                )
+                return
+            except GitHubError as exc:
+                await safe_edit_or_reply(
+                    message, f"❌ Git API error: {html.escape(str(exc))}", reply_markup=_wizard_cancel_kb()
+                )
+                return
+
+            existing = await ctx.store.get_repository_by_github_id(meta["id"])
+            if existing:
+                await safe_edit_or_reply(
+                    message,
+                    f"⚠️ This repository is already monitored as <code>{existing.repo_id}</code>.",
+                    reply_markup=back_to_menu_keyboard(f"repo:view:{existing.repo_id}"),
+                )
+                await ctx.store.clear_wizard_state(message.from_user.id)
+                return
+
+            default_branch = meta.get("default_branch", "main")
+            state.data.update(
+                {
+                    "provider": provider.value,
+                    "host_url": host_url,
+                    "github_repo_id": meta["id"],
+                    "owner": meta["owner"]["login"],
+                    "name": meta["name"],
+                    "full_name": meta["full_name"],
+                    "repo_url": meta["html_url"],
+                    "description": meta.get("description") or "",
+                    "default_branch": default_branch,
+                    "available_branches": branches[:30],
+                    "selected_branches": [default_branch],
+                }
+            )
+            state.step = "select_branches"
+            await ctx.store.save_wizard_state(state)
+            await _render_branch_step(message, state)
+
+        elif state.step == "enter_chats":
+            try:
+                chat_ids = [int(c.strip()) for c in message.text.split(",") if c.strip()]
+            except ValueError:
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Invalid chat ID(s). Enter numeric Telegram chat IDs separated by commas:",
+                    reply_markup=_wizard_cancel_kb(),
+                )
+                return
+            if not chat_ids:
+                await safe_edit_or_reply(message, "❌ Enter at least one chat ID.", reply_markup=_wizard_cancel_kb())
+                return
+
+            # Validate destination permissions using the bot client (which delivers the archives)
+            validated: list[int] = []
+            for cid in dict.fromkeys(chat_ids):
+                try:
+                    await client.get_chat(cid)
+                    validated.append(cid)
+                except Exception as exc:
+                    await safe_edit_or_reply(
+                        message,
+                        f"❌ Cannot access chat <code>{cid}</code>: {html.escape(str(exc))}\n"
+                        "Ensure the bot is added to the destination group/channel with send permissions and try again.",
+                        reply_markup=_wizard_cancel_kb(),
+                    )
+                    return
+
+            state.data["destination_chat_ids"] = validated
+            state.step = "select_interval"
+            await ctx.store.save_wizard_state(state)
+            await _render_interval_step(message)
+
+        elif state.step == "enter_sync_value":
+            val = message.text.strip()
+            mode = state.data.get("initial_sync_mode")
+            if mode == InitialSyncMode.LAST_N.value:
+                try:
+                    n = int(val)
+                    if n < 1 or n > 100:
+                        raise ValueError
+                except ValueError:
+                    await safe_edit_or_reply(
+                        message, "Enter an integer between 1 and 100:", reply_markup=_wizard_cancel_kb()
+                    )
+                    return
+                state.data["initial_sync_value"] = str(n)
+            else:
+                state.data["initial_sync_value"] = val
+
+            state.step = "archive_options"
+            await ctx.store.save_wizard_state(state)
+            await _render_archive_options_step(message, state)
+
+
+async def _start_addrepo_wizard(
+    target: Message | CallbackQuery, ctx: BotContext, user_id: int, chat_id: int
+) -> None:
+    app_settings = await ctx.store.get_settings()
+    state = WizardState(
+        user_id=user_id,
+        chat_id=chat_id,
+        wizard_type="addrepo",
+        step="enter_url",
+        data={
+            "interval_seconds": app_settings.default_monitoring_interval_seconds,
+            "publish_telegraph": app_settings.telegraph_enabled,
+            "notify_on_upload": True,
+        },
+    )
+    await ctx.store.save_wizard_state(state)
+    await safe_edit_or_reply(
+        target,
+        f"{e(':plus:')} <b>Add Git Repository (Step 1/13)</b>\n\n"
+        "Send a public repository URL or <code>owner/repository</code>:\n"
+        "• GitHub (<code>owner/repo</code> or <code>https://github.com/...</code>)\n"
+        "• GitLab (<code>https://gitlab.com/...</code> or self-hosted)\n"
+        "• Codeberg (<code>https://codeberg.org/...</code>)\n"
+        "• Gitea / Forgejo (<code>https://gitea.com/...</code> or custom host)\n"
+        "• Bitbucket (<code>https://bitbucket.org/...</code>)\n"
+        "• Hugging Face (<code>https://huggingface.co/owner/repo</code>, <code>datasets/...</code>, <code>spaces/...</code>)",
+        reply_markup=_wizard_cancel_kb(),
+    )
+
+
+def _wizard_cancel_kb(back_cb: Optional[str] = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if back_cb:
+        rows.append([InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data=back_cb)])
+    rows.append([InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _render_branch_step(target: Message | CallbackQuery, state: WizardState) -> None:
+    branches = state.data.get("available_branches", [])
+    selected = set(state.data.get("selected_branches", []))
+    rows: list[list[InlineKeyboardButton]] = []
+    for b in branches[:12]:
+        mark = "✅" if b in selected else "⬜"
+        rows.append([InlineKeyboardButton(f"{mark} {b}", callback_data=f"wizard:addrepo:branch_toggle:{b}")])
+    rows.append([InlineKeyboardButton("Continue ▶", callback_data="wizard:addrepo:branches_done")])
+    rows.append([InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")])
+
+    desc = html.escape(state.data.get("description") or "No description")
+    await safe_edit_or_reply(
+        target,
+        f"{e(':check_mark_button:')} <b>Repository Validated:</b> {html.escape(state.data['full_name'])}\n"
+        f"<i>{desc[:150]}</i>\n\n"
+        "<b>Step 4/13 — Select branches to monitor:</b>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def _render_account_step(
+    target: Message | CallbackQuery, ctx: BotContext, state: WizardState
+) -> None:
+    accounts = [a for a in await ctx.store.list_accounts() if a.status == AccountStatus.ACTIVE]
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(f"{e(':star:')} Use Default Account", callback_data="wizard:addrepo:account:default")]
+    ]
+    for acc in accounts:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{acc.display_name} ({acc.account_id})",
+                    callback_data=f"wizard:addrepo:account:{acc.account_id}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")])
+    await safe_edit_or_reply(
+        target,
+        f"{e(':bust_in_silhouette:')} <b>Step 5/13 — Select Telegram Uploading Account:</b>",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def _render_interval_step(target: Message | CallbackQuery) -> None:
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("30s", callback_data="wizard:addrepo:interval:30"),
+                InlineKeyboardButton("60s", callback_data="wizard:addrepo:interval:60"),
+                InlineKeyboardButton("2m", callback_data="wizard:addrepo:interval:120"),
+            ],
+            [
+                InlineKeyboardButton("5m", callback_data="wizard:addrepo:interval:300"),
+                InlineKeyboardButton("15m", callback_data="wizard:addrepo:interval:900"),
+                InlineKeyboardButton("30m", callback_data="wizard:addrepo:interval:1800"),
+            ],
+            [InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")],
+        ]
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':stopwatch:')} <b>Step 8/13 — Select Monitoring Interval:</b>",
+        reply_markup=kb,
+    )
+
+
+async def _render_sync_mode_step(target: Message | CallbackQuery) -> None:
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Upload Latest Commit Now", callback_data=f"wizard:addrepo:sync_mode:{InitialSyncMode.LATEST.value}")],
+            [InlineKeyboardButton("Monitor Future Commits Only", callback_data=f"wizard:addrepo:sync_mode:{InitialSyncMode.FUTURE_ONLY.value}")],
+            [InlineKeyboardButton("Archive Latest N Commits", callback_data=f"wizard:addrepo:sync_mode:{InitialSyncMode.LAST_N.value}")],
+            [InlineKeyboardButton("Archive Since Specific SHA", callback_data=f"wizard:addrepo:sync_mode:{InitialSyncMode.SINCE_SHA.value}")],
+            [InlineKeyboardButton("Archive Since Date", callback_data=f"wizard:addrepo:sync_mode:{InitialSyncMode.SINCE_DATE.value}")],
+            [InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")],
+        ]
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':arrows_counterclockwise:')} <b>Step 9/13 — Select Initial Synchronization Mode:</b>",
+        reply_markup=kb,
+    )
+
+
+async def _render_archive_options_step(target: Message | CallbackQuery, state: WizardState) -> None:
+    tg = state.data.get("publish_telegraph", True)
+    notif = state.data.get("notify_on_upload", True)
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton(f"Telegraph: {'ON' if tg else 'OFF'}", callback_data="wizard:addrepo:toggle_telegraph")],
+            [InlineKeyboardButton(f"Notifications: {'ON' if notif else 'OFF'}", callback_data="wizard:addrepo:toggle_notify")],
+            [InlineKeyboardButton("Review Summary ▶", callback_data="wizard:addrepo:to_summary")],
+            [InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data="wizard:addrepo:cancel")],
+        ]
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':gear:')} <b>Step 10/13 — Optional Archive Settings:</b>",
+        reply_markup=kb,
+    )
+
+
+async def _render_summary_step(target: Message | CallbackQuery, state: WizardState) -> None:
+    d = state.data
+    mode = d.get("initial_sync_mode", InitialSyncMode.LATEST.value)
+    val = d.get("initial_sync_value")
+    warn = ""
+    if mode in (InitialSyncMode.LAST_N.value, InitialSyncMode.SINCE_SHA.value, InitialSyncMode.SINCE_DATE.value):
+        warn = f"\n\n{e(':warning:')} <b>Note:</b> Historical archive mode selected ({mode}{' = ' + str(val) if val else ''}). Confirm to proceed."
+
+    text = (
+        f"{e(':clipboard:')} <b>Step 11/13 — Configuration Summary</b>\n\n"
+        f"• <b>Repository:</b> {html.escape(d['full_name'])}\n"
+        f"• <b>Branches:</b> {', '.join(d.get('selected_branches', []))}\n"
+        f"• <b>Account:</b> {d.get('assigned_account_id') or 'Default'}\n"
+        f"• <b>Chats:</b> {', '.join(str(c) for c in d.get('destination_chat_ids', []))}\n"
+        f"• <b>Interval:</b> {d.get('interval_seconds', 60)}s\n"
+        f"• <b>Initial Sync:</b> {mode}{f' ({val})' if val else ''}\n"
+        f"• <b>Telegraph:</b> {'ON' if d.get('publish_telegraph', True) else 'OFF'}"
+        f"{warn}"
+    )
+    kb = confirm_keyboard("wizard:addrepo:confirm_save", "wizard:addrepo:cancel")
+    await safe_edit_or_reply(target, text, reply_markup=kb)
+
+
+async def _finalize_addrepo(
+    _client: Client, query: CallbackQuery, ctx: BotContext, state: WizardState
+) -> None:
+    d = state.data
+    repo = RepositoryConfig(
+        repo_id=f"repo_{secrets.token_hex(4)}",
+        provider=GitProvider(d.get("provider", GitProvider.GITHUB.value)),
+        host_url=d.get("host_url", "https://github.com"),
+        github_repo_id=d["github_repo_id"],
+        owner=d["owner"],
+        name=d["name"],
+        full_name=d["full_name"],
+        repo_url=d["repo_url"],
+        default_branch=d["default_branch"],
+        description=d.get("description"),
+        monitored_branches=d.get("selected_branches", [d["default_branch"]]),
+        monitoring_interval_seconds=d.get("interval_seconds", 60),
+        assigned_account_id=d.get("assigned_account_id"),
+        destination_chat_ids=d.get("destination_chat_ids", []),
+        archive_settings=ArchiveSettings(
+            publish_telegraph=d.get("publish_telegraph", True),
+            notify_on_upload=d.get("notify_on_upload", True),
+        ),
+        initial_sync_mode=InitialSyncMode(d.get("initial_sync_mode", InitialSyncMode.LATEST.value)),
+        initial_sync_value=d.get("initial_sync_value"),
+        added_by_admin_id=query.from_user.id,
+    )
+    await ctx.store.create_repository(repo)
+    await ctx.store.clear_wizard_state(query.from_user.id)
+
+    queued = await ctx.monitor.sync_repository(repo.repo_id)
+    await safe_edit_or_reply(
+        query,
+        f"{e(':check_mark_button:')} <b>Repository Added &amp; Monitoring Started!</b>\n\n"
+        f"• <b>ID:</b> <code>{repo.repo_id}</code>\n"
+        f"• <b>Repository:</b> {html.escape(repo.full_name)}\n"
+        f"• <b>Initial Tasks Queued:</b> {queued}",
+        reply_markup=back_to_menu_keyboard(f"repo:view:{repo.repo_id}"),
+    )
+
+
+async def _send_repos_list(target: Message | CallbackQuery, ctx: BotContext, page: int) -> None:
+    repos = await ctx.store.list_repositories()
+    if not repos:
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(f"{e(':plus:')} Add Repository", callback_data="wizard:addrepo:start")],
+                [InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data="menu:main")],
+            ]
+        )
+        await safe_edit_or_reply(
+            target,
+            f"{e(':file_folder:')} <b>Monitored Repositories</b>\n\nNo repositories configured yet.",
+            reply_markup=kb,
+        )
+        return
+
+    items = [
+        (
+            f"{e(':green_circle:') if r.enabled else e(':pause_button:')} {r.full_name} ({r.repo_id})",
+            f"repo:view:{r.repo_id}",
+        )
+        for r in repos
+    ]
+    kb = paginated_buttons(
+        items,
+        page=page,
+        per_page=6,
+        page_prefix="menu:repos",
+        back_callback="menu:main",
+        extra_rows=[[InlineKeyboardButton(f"{e(':plus:')} Add Repository", callback_data="wizard:addrepo:start")]],
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':file_folder:')} <b>Monitored Repositories ({len(repos)})</b>",
+        reply_markup=kb,
+    )
+
+
+async def _send_repo_detail(target: Message | CallbackQuery, ctx: BotContext, repo_id: str) -> None:
+    repo = await ctx.store.get_repository(repo_id)
+    if not repo:
+        await safe_edit_or_reply(target, "Repository not found.", reply_markup=back_to_menu_keyboard("menu:repos:0"))
+        return
+
+    acc_label = "Default"
+    if repo.assigned_account_id:
+        acc = await ctx.store.get_account(repo.assigned_account_id)
+        acc_label = f"{acc.display_name} ({acc.account_id})" if acc else repo.assigned_account_id
+
+    text = format_repo_details(repo, acc_label)
+    toggle_label = f"{e(':pause_button:')} Pause" if repo.enabled else f"{e(':play_button:')} Resume"
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(f"{e(':arrows_counterclockwise:')} Sync Now", callback_data=f"repo:sync:{repo_id}"),
+                InlineKeyboardButton(toggle_label, callback_data=f"repo:toggle:{repo_id}"),
+            ],
+            [
+                InlineKeyboardButton(f"{e(':gear:')} Edit Settings", callback_data=f"repo:edit:{repo_id}"),
+                InlineKeyboardButton(f"{e(':wastebasket:')} Remove", callback_data=f"repo:remove:{repo_id}"),
+            ],
+            [InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data="menu:repos:0")],
+        ]
+    )
+    await safe_edit_or_reply(target, text, reply_markup=kb)
+
+
+async def _send_repo_edit_menu(target: Message | CallbackQuery, ctx: BotContext, repo_id: str) -> None:
+    repo = await ctx.store.get_repository(repo_id)
+    if not repo:
+        await safe_edit_or_reply(target, "Repository not found.", reply_markup=back_to_menu_keyboard("menu:repos:0"))
+        return
+    kb = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"Interval: {repo.monitoring_interval_seconds}s",
+                    callback_data=f"repo:cycle_interval:{repo_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    f"Telegraph: {'ON' if repo.archive_settings.publish_telegraph else 'OFF'}",
+                    callback_data=f"repo:toggle_telegraph:{repo_id}",
+                ),
+                InlineKeyboardButton(
+                    f"Notify: {'ON' if repo.archive_settings.notify_on_upload else 'OFF'}",
+                    callback_data=f"repo:toggle_notify:{repo_id}",
+                ),
+            ],
+            [InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data=f"repo:view:{repo_id}")],
+        ]
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':gear:')} <b>Edit Settings — {html.escape(repo.full_name)}</b>\n\n"
+        f"For branches, chats, or account assignment you can also use:\n"
+        f"<code>/setbranch {repo_id} main,dev</code>\n"
+        f"<code>/setchat {repo_id} -1001234567890</code>\n"
+        f"<code>/setrepoaccount {repo_id} acc_id</code>",
+        reply_markup=kb,
+    )
