@@ -294,7 +294,16 @@ class MongoStore:
         )
 
     async def delete_repository(self, repo_id: str) -> bool:
+        repo = await self.get_repository(repo_id)
         res = await self.db["repositories"].delete_one({"repo_id": repo_id})
+        if repo:
+            await self.db["commits"].delete_many({"github_repo_id": repo.github_repo_id})
+        else:
+            await self.db["commits"].delete_many({"repo_id": repo_id})
+        await self.db["upload_tasks"].update_many(
+            {"repo_id": repo_id, "status": TaskStatus.PENDING.value},
+            {"$set": {"status": TaskStatus.CANCELLED.value, "updated_at": utc_now()}},
+        )
         return res.deleted_count > 0
 
     # ------------------------------------------------------------------

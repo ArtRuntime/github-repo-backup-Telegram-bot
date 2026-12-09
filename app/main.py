@@ -276,7 +276,7 @@ def build_application():
             stop_supervisor = True
             supervisor_task.cancel()
             await asyncio.gather(supervisor_task, return_exceptions=True)
-            for stop_fn in (monitor.stop, account_manager.stop_all, github.close, store.close):
+            for stop_fn in (monitor.stop, account_manager.stop_all, telegraph.close, github.close, store.close):
                 try:
                     await stop_fn()
                 except Exception as exc:

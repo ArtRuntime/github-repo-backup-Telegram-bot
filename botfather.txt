@@ -8,7 +8,9 @@ users - Manage allowed bot users and admins
 allowuser - Grant bot access to a user ID
 revokeuser - Revoke bot access from a user ID
 admins - Add or remove administrator IDs
-addrepo - Start interactive repository setup wizard
+addrepo - Add a repository (quick mode or interactive wizard)
+no - Cancel pending repository setup or confirmation
+cancel - Cancel pending repository setup or confirmation
 repos - List all monitored repositories
 repoinfo - View details for a repository
 editrepo - Edit settings for a repository

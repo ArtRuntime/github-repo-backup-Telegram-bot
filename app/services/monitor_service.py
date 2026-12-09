@@ -432,7 +432,7 @@ class MonitorService:
 
         queued = 0
         for sha in shas_to_process:
-            if await self._process_detected_commit(repo, branch, sha):
+            if await self._process_detected_commit(repo, branch, sha, force=True):
                 queued += 1
             if sha not in state.known_recent_shas:
                 state.known_recent_shas.append(sha)
@@ -448,8 +448,9 @@ class MonitorService:
 
     async def _collect_n_shas(self, repo: RepositoryConfig, branch: str, n: int) -> list[str]:
         shas: list[str] = []
+        seen: set[str] = set()
         page = 1
-        while len(shas) < n and page <= 5:
+        while len(shas) < n and page <= 10:
             items, _, _ = await self._github.list_commits(
                 repo.owner,
                 repo.name,
@@ -461,8 +462,16 @@ class MonitorService:
             )
             if not items:
                 break
-            shas.extend(c["sha"] for c in items)
-            if len(items) < 100:
+            added_this_page = 0
+            for c in items:
+                sha = c["sha"]
+                if sha not in seen:
+                    seen.add(sha)
+                    shas.append(sha)
+                    added_this_page += 1
+                    if len(shas) >= n:
+                        break
+            if added_this_page == 0:
                 break
             page += 1
         return list(reversed(shas[:n]))
@@ -511,7 +520,8 @@ class MonitorService:
         self, repo: RepositoryConfig, branch: str, since_dt: Optional[datetime]
     ) -> list[str]:
         shas: list[str] = []
-        for page in range(1, 6):
+        seen: set[str] = set()
+        for page in range(1, 11):
             items, _, _ = await self._github.list_commits(
                 repo.owner,
                 repo.name,
@@ -524,8 +534,32 @@ class MonitorService:
             )
             if not items:
                 break
-            shas.extend(c["sha"] for c in items)
-            if len(items) < 50:
+            reached_older = False
+            added_this_page = 0
+            for c in items:
+                sha = c["sha"]
+                if sha in seen:
+                    continue
+                if since_dt is not None:
+                    commit_obj = c.get("commit") or {}
+                    date_str = (
+                        (commit_obj.get("committer") or {}).get("date")
+                        or (commit_obj.get("author") or {}).get("date")
+                    )
+                    if date_str:
+                        try:
+                            c_dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+                            if c_dt.tzinfo is None:
+                                c_dt = c_dt.replace(tzinfo=timezone.utc)
+                            if c_dt < since_dt:
+                                reached_older = True
+                                break
+                        except ValueError:
+                            pass
+                seen.add(sha)
+                shas.append(sha)
+                added_this_page += 1
+            if reached_older or added_this_page == 0:
                 break
         return list(reversed(shas))
 
@@ -583,9 +617,10 @@ class MonitorService:
         sha: str,
         *,
         compare_url: Optional[str] = None,
+        force: bool = False,
     ) -> bool:
         commit_key = f"{repo.github_repo_id}:{branch}:{sha}"
-        if await self._store.commit_exists(commit_key):
+        if not force and await self._store.commit_exists(commit_key):
             return False
 
         raw = await self._github.get_commit(

@@ -968,15 +968,29 @@ class AccountManager:
                 await self._start_account_runtime(acc)
 
         if not target_account_id or target_account_id not in self._runtimes:
-            default_acc = await self._store.get_default_account()
-            if default_acc and default_acc.status == AccountStatus.ACTIVE:
-                if default_acc.account_id not in self._runtimes:
-                    await self._start_account_runtime(default_acc)
-                if default_acc.account_id in self._runtimes:
-                    target_account_id = default_acc.account_id
+            active_accounts = [
+                a for a in await self._store.list_accounts() if a.status == AccountStatus.ACTIVE
+            ]
+
+            def _load_score(acc: TelegramAccount) -> tuple[int, int]:
+                rt = self._runtimes.get(acc.account_id)
+                load = (
+                    (len(rt.active_tasks) + len(rt.queued_task_ids))
+                    if rt
+                    else 0
+                )
+                # Prefer default account when loads are tied
+                return (load, 0 if acc.is_default else 1)
+
+            for candidate in sorted(active_accounts, key=_load_score):
+                if candidate.account_id not in self._runtimes:
+                    await self._start_account_runtime(candidate)
+                if candidate.account_id in self._runtimes:
+                    target_account_id = candidate.account_id
                     await self._store.update_task_fields(
                         task.task_id, {"account_id": target_account_id}
                     )
+                    break
 
         if not target_account_id or target_account_id not in self._runtimes:
             logger.warning(
@@ -1150,7 +1164,7 @@ class AccountManager:
                 if telegraph_url:
                     commit.telegraph_url = telegraph_url
                     await self._store.save_commit(commit)
-                    if self._telegraph.access_token and not settings.telegraph_access_token:
+                    if self._telegraph.access_token and settings.telegraph_access_token != self._telegraph.access_token:
                         settings.telegraph_access_token = self._telegraph.access_token
                         await self._store.save_settings(settings)
 

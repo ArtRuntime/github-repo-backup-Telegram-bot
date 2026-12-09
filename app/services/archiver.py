@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import zipfile
 from dataclasses import dataclass
@@ -108,30 +109,58 @@ def _validate_and_hash_sync(path: Path) -> tuple[int, str]:
 
 
 def _split_file_sync(path: Path, max_part_bytes: int) -> list[Path]:
+    """Split `path` into ordered `.part001..` chunks using in-place tail truncation.
+
+    Splitting from the last chunk backwards and truncating `path` after each chunk keeps
+    peak extra disk usage bounded to at most a single part instead of 2x full archive size.
+    """
     size = path.stat().st_size
     if size <= max_part_bytes:
         return [path]
 
-    parts: list[Path] = []
-    part_num = 1
-    with path.open("rb") as src:
-        while True:
-            part_path = path.with_name(f"{path.name}.part{part_num:03d}")
-            written = 0
+    part_count = math.ceil(size / max_part_bytes)
+    part_paths = [path.with_name(f"{path.name}.part{i:03d}") for i in range(1, part_count + 1)]
+    # Remove any stale partial artifacts in case of retry within the same folder
+    for p in part_paths:
+        p.unlink(missing_ok=True)
+
+    with path.open("r+b") as src:
+        for part_idx in range(part_count, 1, -1):
+            start_offset = (part_idx - 1) * max_part_bytes
+            src.seek(start_offset)
+            part_path = part_paths[part_idx - 1]
+            remaining = (
+                size - start_offset if part_idx == part_count else max_part_bytes
+            )
             with part_path.open("wb") as dst:
-                while written < max_part_bytes:
-                    chunk_size = min(1024 * 1024, max_part_bytes - written)
-                    chunk = src.read(chunk_size)
+                while remaining > 0:
+                    chunk = src.read(min(1024 * 1024, remaining))
                     if not chunk:
                         break
                     dst.write(chunk)
-                    written += len(chunk)
-            if written == 0:
-                part_path.unlink(missing_ok=True)
-                break
-            parts.append(part_path)
-            part_num += 1
-    return parts
+                    remaining -= len(chunk)
+            if remaining != 0:
+                raise ArchiveValidationError(
+                    f"Unexpected EOF while splitting {part_path.name} ({remaining} bytes short)."
+                )
+            src.truncate(start_offset)
+            src.flush()
+
+    path.replace(part_paths[0])
+
+    total_parts_size = 0
+    for p in part_paths:
+        if not p.exists() or not p.is_file():
+            raise ArchiveValidationError(f"Split part missing after creation: {p.name}")
+        p_size = p.stat().st_size
+        if p_size <= 0:
+            raise ArchiveValidationError(f"Split part is empty: {p.name}")
+        total_parts_size += p_size
+    if total_parts_size != size:
+        raise ArchiveValidationError(
+            f"Split integrity check failed: expected {size} bytes, got {total_parts_size} bytes."
+        )
+    return part_paths
 
 
 class ArchiverService:
@@ -190,10 +219,12 @@ class ArchiverService:
         max_bytes = split_size_mb * 1024 * 1024
         if split_enabled and size > max_bytes:
             free_bytes = psutil.disk_usage(str(zip_path.parent)).free
-            if size + 10 * 1024 * 1024 > free_bytes:
+            needed_extra = min(size - max_bytes, max_bytes) + 10 * 1024 * 1024
+            if needed_extra > free_bytes:
                 raise ArchiveValidationError(
-                    f"Archive size ({size / (1024 * 1024):.1f} MB) exceeds available storage "
-                    f"to split ({free_bytes / (1024 * 1024):.1f} MB free)."
+                    f"Splitting {size / (1024 * 1024):.1f} MB archive needs "
+                    f"{needed_extra / (1024 * 1024):.1f} MB extra free storage "
+                    f"({free_bytes / (1024 * 1024):.1f} MB free)."
                 )
             upload_paths = await asyncio.to_thread(_split_file_sync, zip_path, max_bytes)
         else:
@@ -209,43 +240,123 @@ class ArchiverService:
         )
 
     def create_merge_script(
-        self, task_id: str, filename: str, part_count: int, expected_sha256: str
+        self,
+        task_id: str,
+        filename: str,
+        part_count: int,
+        expected_sha256: str,
+        expected_size_bytes: Optional[int] = None,
     ) -> Path:
         """Generate a standalone Python script to reassemble split archive parts."""
         script_name = f"merge_{filename}.py"
         script_path = self.make_temp_path(task_id, script_name)
         script_body = f'''#!/usr/bin/env python3
-"""Reassemble split archive parts into {filename} and verify SHA-256."""
+"""Reassemble split archive parts into {filename} and verify integrity."""
 
+import argparse
 import hashlib
+import shutil
+import sys
+import zipfile
 from pathlib import Path
 
 ARCHIVE_NAME = {filename!r}
 PART_COUNT = {part_count}
 EXPECTED_SHA256 = {expected_sha256!r}
+EXPECTED_SIZE = {expected_size_bytes!r}
+
+
+def _find_parts_dir() -> Path:
+    candidates = [Path(__file__).resolve().parent, Path.cwd()]
+    seen = set()
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (resolved / f"{{ARCHIVE_NAME}}.part001").exists():
+            return resolved
+    return Path(__file__).resolve().parent
 
 
 def main() -> None:
-    base = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(
+        description=f"Merge {{PART_COUNT}} split parts into {{ARCHIVE_NAME}}."
+    )
+    parser.add_argument(
+        "--delete-parts",
+        action="store_true",
+        help="Delete .part001.. files after verified reassembly.",
+    )
+    args = parser.parse_args()
+
+    base = _find_parts_dir()
     parts = [base / f"{{ARCHIVE_NAME}}.part{{i:03d}}" for i in range(1, PART_COUNT + 1)]
     missing = [p.name for p in parts if not p.exists()]
     if missing:
-        raise FileNotFoundError(f"Missing part file(s): {{', '.join(missing)}}")
+        raise FileNotFoundError(
+            f"Missing {{len(missing)}} part file(s) in {{base}}: {{', '.join(missing)}}"
+        )
+
+    total_parts_size = sum(p.stat().st_size for p in parts)
+    if EXPECTED_SIZE is not None and total_parts_size != EXPECTED_SIZE:
+        raise RuntimeError(
+            f"Total part size mismatch! Expected {{EXPECTED_SIZE}} bytes, found {{total_parts_size}} bytes."
+        )
+
+    try:
+        free_bytes = shutil.disk_usage(str(base)).free
+        if free_bytes < total_parts_size + 1024 * 1024:
+            print(
+                f"Warning: low disk space ({{free_bytes / (1024 * 1024):.1f}} MB free, "
+                f"need {{total_parts_size / (1024 * 1024):.1f}} MB).",
+                file=sys.stderr,
+            )
+    except OSError:
+        pass
 
     out_path = base / ARCHIVE_NAME
-    sha256 = hashlib.sha256()
-    with out_path.open("wb") as dst:
-        for idx, part in enumerate(parts, start=1):
-            print(f"Merging part {{idx}}/{{PART_COUNT}}: {{part.name}}")
-            with part.open("rb") as src:
-                while chunk := src.read(1024 * 1024):
-                    dst.write(chunk)
-                    sha256.update(chunk)
+    tmp_path = base / f"{{ARCHIVE_NAME}}.merging"
+    tmp_path.unlink(missing_ok=True)
 
-    actual = sha256.hexdigest()
-    if actual != EXPECTED_SHA256:
-        raise RuntimeError(f"SHA-256 mismatch! Expected {{EXPECTED_SHA256}}, got {{actual}}")
-    print(f"Success! Created {{out_path.name}} (SHA-256 verified: {{actual}})")
+    sha256 = hashlib.sha256()
+    bytes_written = 0
+    try:
+        with tmp_path.open("wb") as dst:
+            for idx, part in enumerate(parts, start=1):
+                print(f"Merging part {{idx}}/{{PART_COUNT}}: {{part.name}}")
+                with part.open("rb") as src:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        sha256.update(chunk)
+                        bytes_written += len(chunk)
+
+        if EXPECTED_SIZE is not None and bytes_written != EXPECTED_SIZE:
+            raise RuntimeError(
+                f"Merged size mismatch! Expected {{EXPECTED_SIZE}} bytes, got {{bytes_written}} bytes."
+            )
+
+        actual = sha256.hexdigest()
+        if actual != EXPECTED_SHA256:
+            raise RuntimeError(f"SHA-256 mismatch! Expected {{EXPECTED_SHA256}}, got {{actual}}")
+
+        if not zipfile.is_zipfile(tmp_path):
+            raise RuntimeError("Merged file did not pass ZIP header verification.")
+
+        tmp_path.replace(out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if args.delete_parts:
+        for part in parts:
+            part.unlink(missing_ok=True)
+        print(f"Removed {{len(parts)}} split part file(s).")
+
+    print(f"Success! Created {{out_path.name}} ({{bytes_written}} bytes, SHA-256 verified: {{actual}})")
 
 
 if __name__ == "__main__":
