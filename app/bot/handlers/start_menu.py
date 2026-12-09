@@ -86,9 +86,11 @@ def _about_text() -> str:
 
 def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
     @bot.on_message(filters.command(["start", "menu"]))
-    async def cmd_start(_client: Client, message: Message) -> None:
-        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
-            await message.reply_text("Unauthorized. Ask an administrator to grant you access.")
+    async def cmd_start(client: Client, message: Message) -> None:
+        uid = message.from_user.id if message.from_user else None
+        if not await ctx.is_authorized(uid):
+            msg = await ctx.get_unauthorized_message(client, uid)
+            await safe_edit_or_reply(message, msg)
             return
         await safe_edit_or_reply(
             message,
