@@ -77,6 +77,7 @@ class AccountRuntime:
     workers: list[asyncio.Task[None]] = field(default_factory=list)
     active_tasks: dict[str, str] = field(default_factory=dict)  # task_id -> description
     queued_task_ids: set[str] = field(default_factory=set)
+    last_activity_at: datetime = field(default_factory=utc_now)
 
 
 NotifyAdminCallback = Callable[[int, str], Awaitable[None]]
@@ -158,19 +159,16 @@ class AccountManager:
         if orphans:
             logger.info("Cleaned up %d orphaned temp directory(s) from prior run.", orphans)
 
-        accounts = await self._store.list_accounts()
-        for acc in accounts:
-            if acc.status == AccountStatus.ACTIVE:
-                await self._start_account_runtime(acc)
-
-        # Resume pending tasks
+        # Lazy-load user clients only if there are pending tasks to resume
         pending_tasks = await self._store.list_tasks_by_status([TaskStatus.PENDING], limit=500)
+        resumed = 0
         for task in pending_tasks:
-            await self.enqueue_task(task)
+            if await self.enqueue_task(task):
+                resumed += 1
         logger.info(
-            "AccountManager started: %d active account(s), %d pending task(s) resumed.",
+            "AccountManager started (lazy mode): %d active runtime(s), %d pending task(s) resumed.",
             len(self._runtimes),
-            len(pending_tasks),
+            resumed,
         )
 
     async def stop_all(self) -> None:
@@ -281,10 +279,23 @@ class AccountManager:
             pass
 
     async def ensure_workers_healthy(self) -> None:
-        """Auto-recover any crashed upload workers or disconnected active clients."""
+        """Auto-recover crashed workers and unload idle user clients to save RAM."""
         if self._stopped:
             return
+        now = utc_now()
         for account_id, runtime in list(self._runtimes.items()):
+            # Unload idle user clients after 120s of inactivity
+            if (
+                runtime.queue.empty()
+                and not runtime.active_tasks
+                and not runtime.queued_task_ids
+                and (now - runtime.last_activity_at).total_seconds() >= 120
+            ):
+                logger.info("Unloading idle user client %s to free RAM.", account_id)
+                await self._stop_account_runtime(account_id)
+                gc.collect()
+                continue
+
             if not getattr(runtime.client, "is_connected", True):
                 logger.warning("User client %s disconnected; restarting runtime.", account_id)
                 await self._stop_account_runtime(account_id)
@@ -837,15 +848,24 @@ class AccountManager:
         return count
 
     async def enqueue_task(self, task: UploadTask) -> bool:
-        """Route a persistent UploadTask to the appropriate account's queue."""
+        """Route a persistent UploadTask to the appropriate account's queue (lazy-loading if needed)."""
         target_account_id = task.account_id
+        if target_account_id and target_account_id not in self._runtimes:
+            acc = await self._store.get_account(target_account_id)
+            if acc and acc.status == AccountStatus.ACTIVE:
+                await self._start_account_runtime(acc)
+
         if not target_account_id or target_account_id not in self._runtimes:
             default_acc = await self._store.get_default_account()
-            if default_acc and default_acc.account_id in self._runtimes:
-                target_account_id = default_acc.account_id
-                await self._store.update_task_fields(
-                    task.task_id, {"account_id": target_account_id}
-                )
+            if default_acc and default_acc.status == AccountStatus.ACTIVE:
+                if default_acc.account_id not in self._runtimes:
+                    await self._start_account_runtime(default_acc)
+                if default_acc.account_id in self._runtimes:
+                    target_account_id = default_acc.account_id
+                    await self._store.update_task_fields(
+                        task.task_id, {"account_id": target_account_id}
+                    )
+
         if not target_account_id or target_account_id not in self._runtimes:
             logger.warning(
                 "No active uploading account available for task %s (%s).",
@@ -857,6 +877,7 @@ class AccountManager:
         runtime = self._runtimes[target_account_id]
         if task.task_id in runtime.queued_task_ids or task.task_id in runtime.active_tasks:
             return False
+        runtime.last_activity_at = utc_now()
         runtime.queued_task_ids.add(task.task_id)
         await runtime.queue.put(task.task_id)
         return True
@@ -887,6 +908,7 @@ class AccountManager:
             finally:
                 runtime.active_tasks.pop(task_id, None)
                 runtime.queued_task_ids.discard(task_id)
+                runtime.last_activity_at = utc_now()
                 runtime.queue.task_done()
 
     async def _execute_task(self, runtime: AccountRuntime, task_id: str) -> None:
@@ -1169,12 +1191,12 @@ class AccountManager:
             # Optional authorized fallback account for ordinary connection failures ONLY
             settings = await self._store.get_settings()
             fallback_id = settings.fallback_account_id
-            if (
-                fallback_id
-                and fallback_id != account.account_id
-                and not task.used_fallback_account
-                and fallback_id in self._runtimes
-            ):
+            fallback_acc = (
+                await self._store.get_account(fallback_id)
+                if fallback_id and fallback_id != account.account_id and not task.used_fallback_account
+                else None
+            )
+            if fallback_acc and fallback_acc.status == AccountStatus.ACTIVE:
                 logger.warning(
                     "Connection failure on %s for task %s (%s); routing to fallback account %s.",
                     account.account_id,
@@ -1191,7 +1213,9 @@ class AccountManager:
                         "last_error": f"Fallback triggered: {exc}",
                     },
                 )
-                await self._runtimes[fallback_id].queue.put(task_id)
+                updated_task = await self._store.get_task(task_id)
+                if updated_task:
+                    await self.enqueue_task(updated_task)
             else:
                 await self._fail_task(account.account_id, task_id, str(exc))
 

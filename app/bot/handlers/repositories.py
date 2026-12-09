@@ -825,7 +825,14 @@ async def _finalize_addrepo(
         f"• <b>ID:</b> <code>{repo.repo_id}</code>\n"
         f"• <b>Repository:</b> {html.escape(repo.full_name)}\n"
         f"• <b>Initial Tasks Queued:</b> {queued}",
-        reply_markup=back_to_menu_keyboard(f"repo:view:{repo.repo_id}"),
+        reply_markup=InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data=f"repo:view:{repo.repo_id}"),
+                    InlineKeyboardButton(f"{e(':wastebasket:')} Delete", callback_data="msg:delete"),
+                ]
+            ]
+        ),
     )
 
 

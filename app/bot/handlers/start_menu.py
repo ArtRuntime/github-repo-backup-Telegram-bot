@@ -591,6 +591,17 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
     async def cb_noop(_client: Client, query: CallbackQuery) -> None:
         await query.answer()
 
+    @bot.on_callback_query(filters.regex(r"^msg:delete$"))
+    async def cb_delete_message(_client: Client, query: CallbackQuery) -> None:
+        if not await ctx.is_authorized(query.from_user.id):
+            await query.answer("Unauthorized", show_alert=True)
+            return
+        await query.answer()
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+
 
 async def _send_health(target: Message | CallbackQuery, ctx: BotContext) -> None:
     snap = ctx.health.snapshot()
