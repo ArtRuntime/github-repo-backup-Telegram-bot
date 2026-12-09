@@ -39,7 +39,9 @@ class MongoStore:
 
     async def connect(self) -> None:
         """Connect to MongoDB and ensure all indexes exist."""
-        self._client = AsyncMongoClient(self._uri, tz_aware=True)
+        self._client = AsyncMongoClient(
+            self._uri, tz_aware=True, maxPoolSize=5, minPoolSize=0
+        )
         self._db = self._client[self._db_name]
         await self.ping()
         await self._ensure_indexes()

@@ -30,7 +30,13 @@ def create_bot_client(ctx: BotContext, session_string: Optional[str] = None) -> 
         bot_token=ctx.settings.bot_token,
         session_string=session_string,
         in_memory=True,
-        workers=32,
+        workers=8,
+        max_message_cache_size=100,
+        max_topic_cache_size=0,
+        max_sticker_set_name_cache_size=0,
+        fetch_topics=False,
+        fetch_stories=False,
+        fetch_stickers=False,
         sleep_threshold=30,
     )
 

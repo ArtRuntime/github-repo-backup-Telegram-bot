@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -192,6 +193,7 @@ def build_application():
                     await account_manager.start_all()
                     await monitor.start()
                     services_started = True
+                    gc.collect()
                     logger.info("All background services started successfully.")
                 except asyncio.CancelledError:
                     return

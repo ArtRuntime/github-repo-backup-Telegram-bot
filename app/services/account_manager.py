@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gc
 import html
 import logging
 import re
@@ -200,6 +201,14 @@ class AccountManager:
             session_string=session_string,
             in_memory=True,
             no_updates=True,
+            workers=1,
+            max_message_cache_size=0,
+            max_topic_cache_size=0,
+            max_sticker_set_name_cache_size=0,
+            fetch_replies=False,
+            fetch_topics=False,
+            fetch_stories=False,
+            fetch_stickers=False,
             sleep_threshold=30,
             max_concurrent_transmissions=2,
         )
@@ -1190,6 +1199,7 @@ class AccountManager:
             await self._fail_task(account.account_id, task_id, str(exc))
         finally:
             await self._archiver.cleanup_task_dir(task_id)
+            gc.collect()
 
     async def _fail_task(self, account_id: str, task_id: str, error: str) -> None:
         logger.error("Task %s failed on %s: %s", task_id, account_id, error)
