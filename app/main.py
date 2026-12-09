@@ -78,6 +78,7 @@ def build_application():
         db_connected = False
         last_gh_check: Optional[datetime] = None
         last_storage_check: Optional[datetime] = None
+        last_auth_cleanup: Optional[datetime] = None
 
         async def _handle_invalid_github_token(token_id: str, reason: str) -> None:
             logger.warning("Removing invalid/expired GitHub token %s: %s", token_id, reason)
@@ -114,7 +115,7 @@ def build_application():
         github.set_token_invalid_callback(_handle_invalid_github_token)
 
         async def _bootstrap_and_supervise() -> None:
-            nonlocal bot, services_started, db_connected, last_gh_check, last_storage_check
+            nonlocal bot, services_started, db_connected, last_gh_check, last_storage_check, last_auth_cleanup
             backoff = 2
             while not stop_supervisor and not services_started:
                 try:
@@ -243,6 +244,12 @@ def build_application():
                         await monitor.start()
                     await account_manager.ensure_workers_healthy()
                     now_utc = datetime.now(timezone.utc)
+                    if last_auth_cleanup is None or (now_utc - last_auth_cleanup).total_seconds() >= 60:
+                        last_auth_cleanup = now_utc
+                        try:
+                            await account_manager.cleanup_stale_auth_sessions()
+                        except Exception as exc:
+                            logger.debug("Auth session cleanup check failed: %s", exc)
                     if last_storage_check is None or (now_utc - last_storage_check).total_seconds() >= 300:
                         last_storage_check = now_utc
                         try:
@@ -293,6 +300,8 @@ def build_application():
         account_manager=account_manager,
         health_service=health,
         github_client=github,
+        bot_token=settings.bot_token,
+        initial_admin_ids=settings.parsed_initial_admin_ids(),
         lifespan=lifespan,
     )
 

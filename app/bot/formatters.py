@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime
 from typing import Optional
 
@@ -107,6 +108,31 @@ def format_archive_caption(
     if telegraph_url:
         lines.append(f"{e(':newspaper:')} <a href=\"{esc(telegraph_url)}\">Full Commit Changelog & Files</a>")
     return "\n".join(lines)[:1024]
+
+
+def append_html_suffix_safely(
+    base_html: str,
+    suffix_html: str = "",
+    max_len: int = 1024,
+) -> str:
+    """Append an HTML suffix to a Telegram HTML caption without splitting HTML tags."""
+    if not suffix_html:
+        combined = base_html
+    else:
+        combined = f"{base_html}{suffix_html}"
+    if len(combined) <= max_len:
+        return combined
+
+    budget = max(0, max_len - len(suffix_html))
+    lines = base_html.splitlines()
+    while len(lines) > 1 and len("\n".join(lines)) > budget:
+        lines.pop()
+    trimmed = "\n".join(lines)
+    if len(trimmed) > budget:
+        # Fall back to plain text on oversized single-line captions to avoid broken tags
+        plain = html.escape(re.sub(r"<[^>]+>", "", trimmed))
+        trimmed = plain[:budget].rstrip()
+    return f"{trimmed}{suffix_html}" if suffix_html else trimmed
 
 
 def format_account_details(

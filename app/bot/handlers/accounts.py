@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 
 from pyrogram import Client, filters
+from pyrogram.errors import BadRequest
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.bot.context import BotContext, safe_edit_or_reply
@@ -251,15 +252,16 @@ async def _start_auth_link(
     ttl_sec = max(60.0, (session.expires_at - session.created_at).total_seconds())
     ttl_min = max(1, round(ttl_sec / 60))
 
-    rows: list[list[InlineKeyboardButton]] = []
-    if login_url.startswith("https://"):
-        rows.append([InlineKeyboardButton(f"{e(':lock:')} Open Secure Login", url=login_url)])
-    rows.append(
+    base_rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data=f"acc:cancel_auth:{session.token}"),
             InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data=f"acc:cancel_auth:{session.token}"),
         ]
-    )
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    if login_url.startswith(("https://", "http://")):
+        rows.append([InlineKeyboardButton(f"{e(':lock:')} Open Login Session", url=login_url)])
+    rows.extend(base_rows)
 
     title = "Reauthenticate Telegram Account" if purpose == AuthSessionPurpose.REAUTH else "Connect Telegram User Account"
     text = (
@@ -268,7 +270,13 @@ async def _start_auth_link(
         f"<code>{html.escape(login_url)}</code>\n\n"
         f"{e(':shield:')} <i>Never send phone numbers, OTP codes, or 2FA passwords in Telegram chat.</i>"
     )
-    sent_msg = await safe_edit_or_reply(target, text, reply_markup=InlineKeyboardMarkup(rows))
+    try:
+        sent_msg = await safe_edit_or_reply(target, text, reply_markup=InlineKeyboardMarkup(rows))
+    except BadRequest as exc:
+        if "BUTTON_URL_INVALID" in str(exc) or "URL" in str(exc).upper():
+            sent_msg = await safe_edit_or_reply(target, text, reply_markup=InlineKeyboardMarkup(base_rows))
+        else:
+            raise
     if sent_msg is not None:
         await ctx.account_manager.register_auth_message(session.token, sent_msg.id, ttl_sec)
 

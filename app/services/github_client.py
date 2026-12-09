@@ -839,7 +839,7 @@ class GitHubClient:
         else:
             raise GitHubError(f"Unsupported Git provider for zipball: {provider}")
 
-        download_timeout = aiohttp.ClientTimeout(total=1800, sock_read=120)
+        download_timeout = aiohttp.ClientTimeout(total=7200, sock_read=180)
 
         total_bytes = 0
         async with self._session.get(

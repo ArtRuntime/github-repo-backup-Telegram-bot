@@ -1,62 +1,979 @@
-"""Self-contained HTML/CSS/JS template for secure Telegram user account login."""
+"""Self-contained HTML/CSS/JS templates for landing UI and secure Telegram account login."""
 
 from __future__ import annotations
 
 import html
+import json
+import re
+from typing import Any, Optional
+
+
+_BOT_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,64}$")
+
+_FONT_STACK = (
+    '"JetBrainsMono NF", "JetBrainsMono Nerd Font", "JetBrains Mono", '
+    'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+)
+
+_FONT_HEAD_LINKS = """  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/mshaugh/nerdfont-webfonts@v3.3.0/build/jetbrainsmono-nf.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/mshaugh/nerdfont-webfonts@v3.3.0/build/jetbrainsmono-nf-medium.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/mshaugh/nerdfont-webfonts@v3.3.0/build/jetbrainsmono-nf-semibold.css" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap" />"""
+
+_SHARED_CSS = """
+    :root {
+      --bg: #080d1a;
+      --card: rgba(15, 23, 42, 0.68);
+      --surface: rgba(15, 23, 42, 0.54);
+      --input-bg: rgba(8, 13, 26, 0.62);
+      --text: #f8fafc;
+      --muted: #cbd5e1;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --accent-hover: #0ea5e9;
+      --danger: #f87171;
+      --success: #4ade80;
+      --border: rgba(148, 163, 184, 0.22);
+    }
+    * {
+      box-sizing: border-box;
+      font-family: inherit;
+    }
+    html, body { min-height: 100%; }
+    body {
+      margin: 0;
+      font-family: __FONT_STACK__;
+      font-feature-settings: "liga" 1, "calt" 1;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem 1rem;
+      overflow-x: hidden;
+      position: relative;
+      cursor: default;
+    }
+    .bg-layer {
+      position: fixed;
+      inset: -32px;
+      z-index: 0;
+      background: url('/static/banner.jpg') center center / cover no-repeat;
+      filter: blur(8px) brightness(0.58) saturate(1.22);
+      transform: scale(1.06);
+      transition: transform 0.25s ease-out;
+      pointer-events: none;
+    }
+    .bg-vignette {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      background:
+        radial-gradient(circle at 20% 20%, rgba(129, 140, 248, 0.22) 0%, transparent 45%),
+        radial-gradient(circle at 80% 80%, rgba(56, 189, 248, 0.20) 0%, transparent 48%),
+        linear-gradient(180deg, rgba(8, 13, 26, 0.35) 0%, rgba(8, 13, 26, 0.72) 100%);
+      pointer-events: none;
+    }
+    #fx-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+      pointer-events: none;
+    }
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(16px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes stepFadeIn {
+      from { opacity: 0; transform: translateY(8px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .glass-panel {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      background: var(--card);
+      backdrop-filter: blur(18px) saturate(135%);
+      -webkit-backdrop-filter: blur(18px) saturate(135%);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow:
+        0 28px 64px rgba(0, 0, 0, 0.62),
+        inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      animation: fadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
+      overflow: hidden;
+    }
+    .glass-panel::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(
+        420px circle at var(--mx, 50%) var(--my, 30%),
+        rgba(56, 189, 248, 0.13),
+        transparent 60%
+      );
+      pointer-events: none;
+      z-index: 0;
+    }
+    .glass-panel > * {
+      position: relative;
+      z-index: 1;
+    }
+    @keyframes ctaSheen {
+      0% { transform: rotate(22deg) translateX(-160%); }
+      100% { transform: rotate(22deg) translateX(460%); }
+    }
+    @keyframes ctaLaunchPulse {
+      0% { transform: scale(0.96); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.75); }
+      45% { transform: scale(1.025); box-shadow: 0 0 34px 10px rgba(129, 140, 248, 0.55); }
+      100% { transform: scale(1); box-shadow: 0 10px 26px rgba(56, 189, 248, 0.28); }
+    }
+    @keyframes ctaInnerRipple {
+      0% { transform: translate(-50%, -50%) scale(0); opacity: 0.75; }
+      100% { transform: translate(-50%, -50%) scale(3.8); opacity: 0; }
+    }
+    .cta-ripple {
+      position: absolute;
+      width: 140px;
+      height: 140px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(255, 255, 255, 0.75) 0%, rgba(56, 189, 248, 0.35) 55%, transparent 72%);
+      pointer-events: none;
+      z-index: 1;
+      animation: ctaInnerRipple 0.68s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    @keyframes ringPop {
+      0% { transform: translate(-50%, -50%) scale(0.15); opacity: 0.9; }
+      100% { transform: translate(-50%, -50%) scale(1.85); opacity: 0; }
+    }
+    .click-ring {
+      position: fixed;
+      width: 58px;
+      height: 58px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.85);
+      box-shadow: 0 0 18px rgba(129, 140, 248, 0.65);
+      pointer-events: none;
+      z-index: 9999;
+      animation: ringPop 0.62s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    @keyframes shockwavePop {
+      0% { transform: translate(-50%, -50%) scale(0.15); opacity: 0.95; }
+      100% { transform: translate(-50%, -50%) scale(4.8); opacity: 0; }
+    }
+    .cta-shockwave {
+      position: fixed;
+      width: 96px;
+      height: 96px;
+      border-radius: 50%;
+      border: 2px solid rgba(56, 189, 248, 0.9);
+      box-shadow: 0 0 28px rgba(129, 140, 248, 0.75), inset 0 0 22px rgba(56, 189, 248, 0.35);
+      pointer-events: none;
+      z-index: 9998;
+      animation: shockwavePop 0.82s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+""".replace("__FONT_STACK__", _FONT_STACK)
+
+_BG_CANVAS_HTML = """  <div class="bg-layer" id="bg-layer" aria-hidden="true"></div>
+  <div class="bg-vignette" aria-hidden="true"></div>
+  <canvas id="fx-canvas" aria-hidden="true"></canvas>"""
+
+_FX_CANVAS_SCRIPT = """  <script>
+    (function () {
+      const canvas = document.getElementById("fx-canvas");
+      const ctx = canvas.getContext("2d");
+      const bg = document.getElementById("bg-layer");
+      const card = document.getElementById("main-card");
+      const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      let w = 0, h = 0, dpr = 1;
+      function resize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        w = window.innerWidth;
+        h = window.innerHeight;
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+        canvas.style.width = w + "px";
+        canvas.style.height = h + "px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      resize();
+      window.addEventListener("resize", resize);
+
+      const FLAKE_COUNT = reducedMotion ? 18 : 68;
+      const flakes = [];
+      const bursts = [];
+      const trail = [];
+      let windOffset = 0;
+      let windBoost = 0;
+
+      function makeFlake(randomY) {
+        const depth = Math.random();
+        return {
+          x: Math.random() * w,
+          y: randomY ? Math.random() * h : -12,
+          r: 1.1 + depth * 2.6,
+          vy: 0.45 + depth * 1.15,
+          vx: (Math.random() - 0.5) * 0.4,
+          phase: Math.random() * Math.PI * 2,
+          alpha: 0.25 + depth * 0.55,
+          crystal: depth > 0.72
+        };
+      }
+      for (let i = 0; i < FLAKE_COUNT; i++) flakes.push(makeFlake(true));
+
+      const palette = ["#38bdf8", "#818cf8", "#e0f2fe", "#c4b5fd", "#ffffff"];
+      function spawnClickBurst(x, y) {
+        const ring = document.createElement("span");
+        ring.className = "click-ring";
+        ring.style.left = x + "px";
+        ring.style.top = y + "px";
+        document.body.appendChild(ring);
+        ring.addEventListener("animationend", () => ring.remove());
+
+        const count = reducedMotion ? 6 : 16;
+        for (let i = 0; i < count; i++) {
+          const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.35;
+          const speed = 1.8 + Math.random() * 4.2;
+          bursts.push({
+            x: x,
+            y: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 0.8,
+            size: 1.8 + Math.random() * 2.8,
+            life: 1.0,
+            decay: 0.02 + Math.random() * 0.02,
+            color: palette[Math.floor(Math.random() * palette.length)]
+          });
+        }
+      }
+
+      function spawnElementLaunch(btn, x, y, options) {
+        const opts = options || {};
+        const rect = btn.getBoundingClientRect();
+        const cx = x || (rect.left + rect.width / 2);
+        const cy = y || (rect.top + rect.height / 2);
+
+        const ripple = document.createElement("span");
+        ripple.className = "cta-ripple";
+        ripple.style.left = (cx - rect.left) + "px";
+        ripple.style.top = (cy - rect.top) + "px";
+        btn.appendChild(ripple);
+        ripple.addEventListener("animationend", () => ripple.remove());
+
+        const waveDelays = opts.shockwaves === false ? [] : [0, 120];
+        waveDelays.forEach(delay => {
+          setTimeout(() => {
+            const wave = document.createElement("span");
+            wave.className = "cta-shockwave";
+            wave.style.left = cx + "px";
+            wave.style.top = cy + "px";
+            document.body.appendChild(wave);
+            wave.addEventListener("animationend", () => wave.remove());
+          }, delay);
+        });
+
+        btn.classList.remove("launching");
+        void btn.offsetWidth;
+        btn.classList.add("launching");
+
+        windBoost = reducedMotion ? 0.6 : (opts.windBoost || 2.2);
+        const count = reducedMotion ? 10 : (opts.particles || 26);
+        for (let i = 0; i < count; i++) {
+          const px = rect.left + Math.random() * rect.width;
+          const py = rect.top + Math.random() * rect.height;
+          const angle = Math.atan2(py - cy, px - cx) + (Math.random() - 0.5) * 0.7;
+          const speed = 2.2 + Math.random() * 5.0;
+          bursts.push({
+            x: cx + (Math.random() - 0.5) * 24,
+            y: cy + (Math.random() - 0.5) * 12,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed - 1.1,
+            size: 2.0 + Math.random() * 3.2,
+            life: 1.0,
+            decay: 0.015 + Math.random() * 0.015,
+            color: palette[Math.floor(Math.random() * palette.length)]
+          });
+        }
+      }
+
+      const enterBtn = document.getElementById("enter-bot-btn");
+      const botCard = enterBtn ? enterBtn.closest(".bot-card") : null;
+      let ctaResetTimer = null;
+      if (enterBtn) {
+        enterBtn.addEventListener("click", function (e) {
+          const rect = enterBtn.getBoundingClientRect();
+          const cx = e.clientX || (rect.left + rect.width / 2);
+          const cy = e.clientY || (rect.top + rect.height / 2);
+          spawnElementLaunch(enterBtn, cx, cy, { windBoost: 3.2, particles: 34 });
+
+          if (botCard) {
+            botCard.classList.remove("launching");
+            void botCard.offsetWidth;
+            botCard.classList.add("launching");
+          }
+          const labelEl = enterBtn.querySelector(".cta-label");
+          if (labelEl) {
+            if (!labelEl.dataset.origText) labelEl.dataset.origText = labelEl.textContent;
+            labelEl.textContent = "Opening Telegram Chat...";
+            clearTimeout(ctaResetTimer);
+            ctaResetTimer = setTimeout(() => {
+              labelEl.textContent = labelEl.dataset.origText;
+              enterBtn.classList.remove("launching");
+              if (botCard) botCard.classList.remove("launching");
+            }, 1500);
+          }
+        });
+      }
+
+      document.querySelectorAll("button.primary").forEach(btn => {
+        btn.addEventListener("click", function (e) {
+          if (btn.disabled) return;
+          const rect = btn.getBoundingClientRect();
+          const cx = e.clientX || (rect.left + rect.width / 2);
+          const cy = e.clientY || (rect.top + rect.height / 2);
+          spawnElementLaunch(btn, cx, cy, { windBoost: 1.8, particles: 24 });
+        });
+      });
+
+      window.__fxCelebrate = function () {
+        if (!card) return;
+        const rect = card.getBoundingClientRect();
+        spawnElementLaunch(
+          card,
+          rect.left + rect.width / 2,
+          rect.top + rect.height / 2,
+          { windBoost: 3.4, particles: 40 }
+        );
+      };
+
+      window.addEventListener("pointerdown", function (e) {
+        if (e.target && e.target.closest && e.target.closest("#enter-bot-btn, button.primary")) return;
+        spawnClickBurst(e.clientX, e.clientY);
+      });
+
+      let lastTrail = 0;
+      window.addEventListener("pointermove", function (e) {
+        const nx = (e.clientX / Math.max(w, 1)) - 0.5;
+        const ny = (e.clientY / Math.max(h, 1)) - 0.5;
+        windOffset = nx * 0.9;
+        if (!reducedMotion && bg) {
+          bg.style.transform = `scale(1.06) translate3d(${(-nx * 14).toFixed(1)}px, ${(-ny * 10).toFixed(1)}px, 0)`;
+        }
+        if (card) {
+          const rect = card.getBoundingClientRect();
+          card.style.setProperty("--mx", (e.clientX - rect.left) + "px");
+          card.style.setProperty("--my", (e.clientY - rect.top) + "px");
+        }
+        const now = performance.now();
+        if (!reducedMotion && now - lastTrail > 38) {
+          lastTrail = now;
+          trail.push({
+            x: e.clientX,
+            y: e.clientY,
+            r: 1.6 + Math.random() * 1.4,
+            life: 0.85,
+            color: Math.random() > 0.5 ? "#38bdf8" : "#818cf8"
+          });
+        }
+      }, { passive: true });
+
+      function drawCrystal(x, y, r, alpha) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.strokeStyle = `rgba(224, 242, 254, ${alpha.toFixed(2)})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let a = 0; a < 3; a++) {
+          const ang = (a * Math.PI) / 3;
+          const dx = Math.cos(ang) * r * 1.45;
+          const dy = Math.sin(ang) * r * 1.45;
+          ctx.moveTo(-dx, -dy);
+          ctx.lineTo(dx, dy);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function tick() {
+        ctx.clearRect(0, 0, w, h);
+        windBoost *= 0.96;
+        if (windBoost < 0.01) windBoost = 0;
+
+        for (let i = 0; i < flakes.length; i++) {
+          const f = flakes[i];
+          f.phase += 0.018;
+          f.y += f.vy + windBoost * 0.45;
+          f.x += f.vx + Math.sin(f.phase) * 0.45 + windOffset + windBoost;
+          if (f.y > h + 14) {
+            flakes[i] = makeFlake(false);
+            continue;
+          }
+          if (f.x < -12) f.x = w + 10;
+          if (f.x > w + 12) f.x = -10;
+
+          if (f.crystal) {
+            drawCrystal(f.x, f.y, f.r, f.alpha);
+          } else {
+            ctx.beginPath();
+            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+            ctx.fillStyle = `rgba(226, 232, 240, ${f.alpha.toFixed(2)})`;
+            ctx.fill();
+          }
+        }
+
+        for (let i = trail.length - 1; i >= 0; i--) {
+          const t = trail[i];
+          t.life -= 0.035;
+          t.y -= 0.25;
+          if (t.life <= 0) { trail.splice(i, 1); continue; }
+          ctx.globalAlpha = t.life * 0.55;
+          ctx.fillStyle = t.color;
+          ctx.beginPath();
+          ctx.arc(t.x, t.y, t.r * t.life, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        for (let i = bursts.length - 1; i >= 0; i--) {
+          const b = bursts[i];
+          b.x += b.vx;
+          b.y += b.vy;
+          b.vy += 0.08;
+          b.vx *= 0.97;
+          b.life -= b.decay;
+          if (b.life <= 0) { bursts.splice(i, 1); continue; }
+          ctx.globalAlpha = b.life;
+          ctx.fillStyle = b.color;
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, b.size * b.life, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.globalAlpha = 1;
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    })();
+  </script>"""
+
+
+def _fmt_uptime(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, s = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if mins or not parts:
+        parts.append(f"{mins}m")
+    if not days and not hours and not mins:
+        return f"{s}s"
+    return " ".join(parts)
+
+
+def _render_creator_credit(
+    admin_username: Optional[str] = None,
+    admin_name: Optional[str] = None,
+    admin_id: Optional[int] = None,
+) -> str:
+    safe_user = (
+        admin_username.lstrip("@")
+        if admin_username and _BOT_USERNAME_RE.match(admin_username.lstrip("@"))
+        else None
+    )
+    if safe_user:
+        esc = html.escape(safe_user, quote=True)
+        return (
+            f'Created by <a href="https://t.me/{esc}" target="_blank" '
+            f'rel="noopener noreferrer">@{esc}</a>'
+        )
+    if admin_id is not None:
+        label = html.escape(admin_name or str(admin_id))
+        return (
+            f'Created by <a href="tg://user?id={int(admin_id)}">{label}</a>'
+        )
+    return "Created by Administrator"
+
+
+def render_home_page(
+    *,
+    bot_username: Optional[str] = None,
+    bot_name: Optional[str] = None,
+    has_bot_avatar: bool = False,
+    admin_username: Optional[str] = None,
+    admin_name: Optional[str] = None,
+    admin_id: Optional[int] = None,
+    db_connected: bool = True,
+    uptime_seconds: float = 0.0,
+) -> str:
+    safe_username = (
+        bot_username.lstrip("@")
+        if bot_username and _BOT_USERNAME_RE.match(bot_username.lstrip("@"))
+        else None
+    )
+    safe_bot_name = html.escape(bot_name or "Git Repository Archiver Bot")
+    status_label = "Online" if db_connected else "Degraded (DB disconnected)"
+    status_dot_color = "#4ade80" if db_connected else "#f59e0b"
+    status_bg = "rgba(74, 222, 128, 0.12)" if db_connected else "rgba(245, 158, 11, 0.12)"
+    status_border = "rgba(74, 222, 128, 0.35)" if db_connected else "rgba(245, 158, 11, 0.35)"
+    uptime_label = html.escape(_fmt_uptime(uptime_seconds))
+    avatar_inner_html = (
+        f'<img src="/static/bot-avatar" alt="{safe_bot_name}" '
+        'onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\';" />'
+        '<span class="bot-avatar-fallback" style="display:none;">🤖</span>'
+        if has_bot_avatar
+        else '<span class="bot-avatar-fallback">🤖</span>'
+    )
+
+    if safe_username:
+        esc_user = html.escape(safe_username, quote=True)
+        bot_cta_html = f"""
+        <div class="bot-card">
+          <div class="bot-meta">
+            <div class="bot-avatar" aria-hidden="true">{avatar_inner_html}</div>
+            <div>
+              <div class="bot-name">{safe_bot_name}</div>
+              <div class="bot-handle">@{esc_user}</div>
+            </div>
+          </div>
+          <a class="cta-btn" id="enter-bot-btn" href="https://t.me/{esc_user}" target="_blank" rel="noopener noreferrer">
+            <span class="cta-content">
+              <svg class="cta-plane" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+              </svg>
+              <span class="cta-label">Enter Bot Chat (@{esc_user})</span>
+              <span class="cta-arrow" aria-hidden="true">→</span>
+            </span>
+          </a>
+          <p class="cta-hint">
+            Open the chat on Telegram and send <code>/start</code> or <code>/help</code> to add repositories,
+            connect upload accounts, and manage archive tasks.
+          </p>
+        </div>"""
+    else:
+        bot_cta_html = """
+        <div class="bot-card">
+          <div class="bot-meta">
+            <div class="bot-avatar" aria-hidden="true">{avatar_inner_html}</div>
+            <div>
+              <div class="bot-name">Telegram Management Bot</div>
+              <div class="bot-handle">Connecting...</div>
+            </div>
+          </div>
+          <p class="cta-hint" style="margin-top: 0.75rem;">
+            Bot username is currently unavailable. Open your configured Telegram bot chat directly and send
+            <code>/start</code> once connected.
+          </p>
+        </div>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GitHub Repo Monitor &amp; Telegram Archiver</title>
+{_FONT_HEAD_LINKS}
+  <style>
+{_SHARED_CSS}
+    .wrap {{
+      max-width: 740px;
+      padding: 2rem;
+    }}
+    .top-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+      margin-bottom: 1.15rem;
+    }}
+    .pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.32rem 0.8rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: {status_bg};
+      border: 1px solid {status_border};
+      color: var(--text);
+      backdrop-filter: blur(8px);
+    }}
+    .dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: {status_dot_color};
+      box-shadow: 0 0 10px {status_dot_color};
+      display: inline-block;
+    }}
+    .uptime {{
+      font-size: 0.78rem;
+      color: var(--muted);
+    }}
+    h1 {{
+      margin: 0 0 0.55rem;
+      font-size: 1.48rem;
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+      background: linear-gradient(120deg, #f8fafc 30%, #a5b4fc 68%, #38bdf8 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }}
+    .lead {{
+      margin: 0 0 1.45rem;
+      font-size: 0.87rem;
+      line-height: 1.6;
+      color: var(--muted);
+    }}
+    .bot-card {{
+      background: var(--surface);
+      border: 1px solid rgba(129, 140, 248, 0.28);
+      border-radius: 14px;
+      padding: 1.25rem;
+      margin-bottom: 1.5rem;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }}
+    .bot-card:hover {{
+      border-color: rgba(56, 189, 248, 0.55);
+    }}
+    .bot-meta {{
+      display: flex;
+      align-items: center;
+      gap: 0.85rem;
+      margin-bottom: 1rem;
+    }}
+    .bot-avatar {{
+      width: 48px;
+      height: 48px;
+      border-radius: 13px;
+      background: linear-gradient(135deg, rgba(129, 140, 248, 0.28), rgba(56, 189, 248, 0.24));
+      border: 1px solid rgba(129, 140, 248, 0.45);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.4rem;
+      flex-shrink: 0;
+      overflow: hidden;
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.22);
+      transition: transform 0.2s ease, border-color 0.2s ease;
+    }}
+    .bot-card:hover .bot-avatar {{
+      transform: scale(1.05);
+      border-color: rgba(56, 189, 248, 0.72);
+    }}
+    .bot-avatar img {{
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }}
+    .bot-avatar-fallback {{
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }}
+    .bot-name {{
+      font-size: 1.02rem;
+      font-weight: 700;
+    }}
+    .bot-handle {{
+      font-size: 0.86rem;
+      color: var(--accent);
+      margin-top: 0.1rem;
+    }}
+    .cta-btn {{
+      position: relative;
+      display: block;
+      width: 100%;
+      text-align: center;
+      padding: 0.88rem 1rem;
+      border-radius: 11px;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #060b16;
+      font-weight: 700;
+      font-size: 0.96rem;
+      text-decoration: none;
+      overflow: hidden;
+      box-shadow: 0 10px 26px rgba(56, 189, 248, 0.28);
+      transition: filter 0.18s ease, transform 0.14s ease, box-shadow 0.18s ease;
+    }}
+    .cta-btn:hover {{
+      filter: brightness(1.08);
+      transform: translateY(-2px);
+      box-shadow: 0 14px 32px rgba(129, 140, 248, 0.36);
+    }}
+    .cta-btn:active {{
+      transform: translateY(0) scale(0.975);
+    }}
+    .cta-btn::after {{
+      content: "";
+      position: absolute;
+      top: -40%;
+      left: -45%;
+      width: 38%;
+      height: 180%;
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.5), transparent);
+      transform: rotate(22deg) translateX(-160%);
+      pointer-events: none;
+    }}
+    .cta-btn:hover::after {{
+      animation: ctaSheen 0.85s ease forwards;
+    }}
+    .cta-content {{
+      position: relative;
+      z-index: 2;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.55rem;
+    }}
+    .cta-plane, .cta-arrow {{
+      display: inline-flex;
+      flex-shrink: 0;
+      transition: transform 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+    }}
+    .cta-btn:hover .cta-plane {{
+      transform: translate(3px, -2px) scale(1.1);
+    }}
+    .cta-btn:hover .cta-arrow {{
+      transform: translateX(4px);
+    }}
+    .cta-btn.launching {{
+      animation: ctaLaunchPulse 0.72s cubic-bezier(0.16, 1, 0.3, 1);
+    }}
+    .cta-btn.launching::after {{
+      animation: ctaSheen 0.65s ease forwards;
+    }}
+    .cta-btn.launching .cta-plane {{
+      animation: planeTakeoff 0.85s cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    .bot-card.launching {{
+      animation: cardAuraPulse 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+    }}
+    @keyframes cardAuraPulse {{
+      0% {{ border-color: rgba(56, 189, 248, 0.9); box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.45); }}
+      50% {{ border-color: rgba(129, 140, 248, 0.95); box-shadow: 0 0 36px 4px rgba(129, 140, 248, 0.28); }}
+      100% {{ border-color: rgba(129, 140, 248, 0.28); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }}
+    }}
+    @keyframes planeTakeoff {{
+      0% {{ transform: translate(0, 0) scale(1) rotate(0deg); opacity: 1; }}
+      45% {{ transform: translate(28px, -22px) scale(1.3) rotate(14deg); opacity: 0; }}
+      50% {{ transform: translate(-22px, 16px) scale(0.75) rotate(-10deg); opacity: 0; }}
+      100% {{ transform: translate(0, 0) scale(1) rotate(0deg); opacity: 1; }}
+    }}
+    .cta-hint {{
+      margin: 0.78rem 0 0;
+      font-size: 0.82rem;
+      color: var(--muted);
+      line-height: 1.45;
+    }}
+    code {{
+      background: rgba(148, 163, 184, 0.16);
+      padding: 0.12rem 0.38rem;
+      border-radius: 5px;
+      color: var(--text);
+      font-size: 0.8rem;
+    }}
+    .section-title {{
+      font-size: 0.82rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 0 0 0.85rem;
+    }}
+    .grid {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 0.85rem;
+      margin-bottom: 1.5rem;
+    }}
+    .feat {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1rem;
+      transition: transform 0.18s ease, border-color 0.2s ease, background 0.2s ease;
+      cursor: pointer;
+      user-select: none;
+    }}
+    .feat:hover {{
+      transform: translateY(-2px);
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(30, 41, 59, 0.62);
+    }}
+    .feat:active {{
+      transform: scale(0.985);
+    }}
+    .feat h3 {{
+      margin: 0 0 0.35rem;
+      font-size: 0.92rem;
+      color: var(--text);
+    }}
+    .feat p {{
+      margin: 0;
+      font-size: 0.82rem;
+      line-height: 1.45;
+      color: var(--muted);
+    }}
+    .footer {{
+      border-top: 1px solid var(--border);
+      padding-top: 1rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }}
+    .footer a {{
+      color: var(--accent);
+      text-decoration: none;
+    }}
+    .footer a:hover {{
+      text-decoration: underline;
+    }}
+    .creator-badge {{
+      margin-left: auto;
+      padding: 0.3rem 0.72rem;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.62);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      font-size: 0.78rem;
+    }}
+  </style>
+</head>
+<body>
+{_BG_CANVAS_HTML}
+
+  <main class="wrap glass-panel" id="main-card">
+    <div class="top-bar">
+      <span class="pill"><span class="dot"></span>{html.escape(status_label)}</span>
+      <span class="uptime">Uptime: {uptime_label}</span>
+    </div>
+
+    <h1>📦 GitHub Repo Monitor &amp; Telegram Archiver</h1>
+    <p class="lead">
+      Continuously monitors public repositories across GitHub, GitLab, Codeberg, Gitea, Bitbucket, and Hugging Face,
+      tracks every commit, and archives exact-commit source code ZIPs directly to Telegram chats, groups, and channels.
+    </p>
+
+    {bot_cta_html}
+
+    <div class="section-title">About This Bot</div>
+    <section class="grid">
+      <div class="feat">
+        <h3>🔀 Multi-Platform Tracking</h3>
+        <p>Monitors multiple branches per repository with ETag caching, rate-limit handling, and multi-token pooling.</p>
+      </div>
+      <div class="feat">
+        <h3>🗜️ 1.8 GB Auto-Split + Merge</h3>
+        <p>Automatically splits huge archives into Telegram-safe chunks and attaches a SHA-256 Python merge script.</p>
+      </div>
+      <div class="feat">
+        <h3>🔐 Dynamic User Accounts</h3>
+        <p>Connect multiple Telegram uploading accounts via encrypted single-use web auth — no plain-text secrets.</p>
+      </div>
+      <div class="feat">
+        <h3>📰 Changelogs &amp; Recovery</h3>
+        <p>Publishes commit changelogs to Telegra.ph / Graph.org and persists tasks in MongoDB across restarts.</p>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>
+        Open Source at
+        <a href="https://github.com/ArtRuntime/github-repo-backup-Telegram-bot" target="_blank" rel="noopener noreferrer">GitHub</a>
+        · <a href="/health">Health JSON (/health)</a>
+      </span>
+      <span class="creator-badge">{_render_creator_credit(admin_username, admin_name, admin_id)}</span>
+    </footer>
+  </main>
+
+{_FX_CANVAS_SCRIPT}
+</body>
+</html>"""
+
+
+def _safe_js_json(value: Any) -> str:
+    return json.dumps(value).replace("</", "<\\/")
 
 
 def render_auth_page(
-    token: str, purpose: str, expires_iso: str, expires_epoch_ms: int = 0
+    token: str,
+    purpose: str,
+    expires_iso: str,
+    expires_epoch_ms: int = 0,
+    admin_username: Optional[str] = None,
+    admin_name: Optional[str] = None,
+    admin_id: Optional[int] = None,
+    initial_step: str = "awaiting_phone",
+    initial_code_info: Optional[dict[str, Any]] = None,
+    initial_notice: Optional[str] = None,
 ) -> str:
     safe_token = html.escape(token, quote=True)
     title = "Reauthenticate Telegram Account" if purpose == "reauth" else "Connect Telegram Account"
+    start_phone_cls = "step-pane" if initial_step == "awaiting_phone" else "step-pane hidden"
+    start_code_cls = "step-pane" if initial_step == "awaiting_code" else "step-pane hidden"
+    start_pw_cls = "step-pane" if initial_step == "awaiting_password" else "step-pane hidden"
+    tabs_cls = "tabs" if initial_step == "awaiting_phone" else "tabs hidden"
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{title}</title>
+{_FONT_HEAD_LINKS}
   <style>
-    :root {{
-      --bg: #0b1120;
-      --card: #131c31;
-      --surface: #0f172a;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-hover: #0ea5e9;
-      --danger: #f87171;
-      --success: #4ade80;
-      --border: #26334d;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top, #172554 0%, var(--bg) 55%);
-      color: var(--text);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      padding: 1rem;
-    }}
+{_SHARED_CSS}
     .card {{
-      width: 100%;
-      max-width: 450px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 1.75rem;
-      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.5);
+      max-width: 470px;
+      padding: 1.85rem;
     }}
-    h1 {{ font-size: 1.3rem; margin: 0 0 0.4rem; letter-spacing: -0.01em; }}
-    p.sub {{ font-size: 0.85rem; color: var(--muted); margin: 0 0 1.25rem; line-height: 1.45; }}
+    .auth-badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.28rem 0.72rem;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: var(--accent);
+      margin-bottom: 0.85rem;
+    }}
+    h1 {{
+      font-size: 1.28rem;
+      margin: 0 0 0.45rem;
+      letter-spacing: -0.02em;
+      background: linear-gradient(120deg, #f8fafc 30%, #a5b4fc 70%, #38bdf8 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }}
+    p.sub {{ font-size: 0.82rem; color: var(--muted); margin: 0 0 1.25rem; line-height: 1.5; }}
     .tabs {{
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 0.4rem;
-      background: var(--surface);
+      background: var(--input-bg);
       padding: 0.3rem;
       border-radius: 10px;
       border: 1px solid var(--border);
@@ -68,117 +985,174 @@ def render_auth_page(
       border: none;
       background: transparent;
       color: var(--muted);
-      font-size: 0.85rem;
+      font-size: 0.82rem;
       font-weight: 600;
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: all 0.18s ease;
     }}
     .tab.active {{
-      background: var(--accent);
-      color: #0b1120;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #060b16;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.25);
     }}
-    label {{ display: block; font-size: 0.82rem; font-weight: 500; margin-bottom: 0.45rem; color: var(--muted); }}
+    .step-pane {{
+      animation: stepFadeIn 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+    }}
+    label {{ display: block; font-size: 0.8rem; font-weight: 500; margin-bottom: 0.45rem; color: var(--muted); }}
     input, textarea {{
       width: 100%;
       padding: 0.75rem 0.9rem;
-      border-radius: 9px;
+      border-radius: 10px;
       border: 1px solid var(--border);
-      background: var(--surface);
+      background: var(--input-bg);
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.9rem;
       margin-bottom: 1rem;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
     }}
     textarea {{
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.82rem;
+      font-size: 0.78rem;
       resize: vertical;
       min-height: 108px;
-      line-height: 1.4;
+      line-height: 1.45;
     }}
     input:focus, textarea:focus {{
       outline: none;
       border-color: var(--accent);
-      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
+      background: rgba(8, 13, 26, 0.82);
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
     }}
     button.primary {{
+      position: relative;
+      overflow: hidden;
       width: 100%;
-      padding: 0.78rem;
-      border-radius: 9px;
+      padding: 0.82rem 1rem;
+      border-radius: 10px;
       border: none;
-      background: var(--accent);
-      color: #0b1120;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #060b16;
       font-weight: 700;
-      font-size: 0.95rem;
+      font-size: 0.92rem;
       cursor: pointer;
-      transition: background 0.15s ease, opacity 0.15s ease;
+      box-shadow: 0 10px 26px rgba(56, 189, 248, 0.25);
+      transition: filter 0.18s ease, transform 0.14s ease, box-shadow 0.18s ease, opacity 0.15s ease;
     }}
-    button.primary:hover:not(:disabled) {{ background: var(--accent-hover); }}
+    button.primary::after {{
+      content: "";
+      position: absolute;
+      top: -40%;
+      left: -45%;
+      width: 38%;
+      height: 180%;
+      background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.48), transparent);
+      transform: rotate(22deg) translateX(-160%);
+      pointer-events: none;
+    }}
+    button.primary:hover:not(:disabled) {{
+      filter: brightness(1.08);
+      transform: translateY(-2px);
+      box-shadow: 0 14px 32px rgba(129, 140, 248, 0.34);
+    }}
+    button.primary:hover:not(:disabled)::after {{
+      animation: ctaSheen 0.85s ease forwards;
+    }}
+    button.primary:active:not(:disabled) {{
+      transform: translateY(0) scale(0.975);
+    }}
+    button.primary.launching {{
+      animation: ctaLaunchPulse 0.68s cubic-bezier(0.16, 1, 0.3, 1);
+    }}
     button.primary:disabled {{ opacity: 0.6; cursor: not-allowed; }}
     button.secondary {{
       width: 100%;
       padding: 0.7rem;
-      border-radius: 9px;
+      border-radius: 10px;
       margin-top: 0.65rem;
-      background: transparent;
+      background: rgba(15, 23, 42, 0.45);
       color: var(--muted);
       border: 1px solid var(--border);
       font-weight: 600;
-      font-size: 0.88rem;
+      font-size: 0.84rem;
       cursor: pointer;
+      transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
     }}
-    button.secondary:hover:not(:disabled) {{ color: var(--text); border-color: #475569; }}
-    .hint {{ font-size: 0.78rem; color: var(--muted); margin: -0.55rem 0 1rem; }}
+    button.secondary:hover:not(:disabled) {{
+      color: var(--text);
+      border-color: rgba(148, 163, 184, 0.48);
+      background: rgba(30, 41, 59, 0.55);
+    }}
+    .hint {{ font-size: 0.76rem; color: var(--muted); margin: -0.55rem 0 1rem; }}
     .msg {{
       margin-top: 1rem;
-      font-size: 0.86rem;
-      padding: 0.7rem 0.85rem;
-      border-radius: 9px;
+      font-size: 0.82rem;
+      padding: 0.72rem 0.88rem;
+      border-radius: 10px;
       display: none;
-      line-height: 1.4;
+      line-height: 1.45;
+      animation: stepFadeIn 0.25s ease;
     }}
     .msg.error {{ display: block; background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.35); color: var(--danger); }}
     .msg.success {{ display: block; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.35); color: var(--success); }}
     .hidden {{ display: none; }}
-    .footer {{ margin-top: 1.25rem; font-size: 0.75rem; color: var(--muted); text-align: center; }}
+    .footer {{
+      margin-top: 1.35rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--border);
+      font-size: 0.74rem;
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.55;
+    }}
+    .footer a {{ color: var(--accent); text-decoration: none; }}
+    .footer a:hover {{ text-decoration: underline; }}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>{title}</h1>
-    <p class="sub">Single-use encrypted authentication session. Credentials are never logged or stored in plain text.</p>
+{_BG_CANVAS_HTML}
 
-    <div id="mode-tabs" class="tabs">
+  <div class="card glass-panel" id="main-card">
+    <div class="auth-badge">🔐 Encrypted Single-Use Session</div>
+    <h1>{title}</h1>
+    <p class="sub">Credentials are verified live against Telegram and never logged or stored in plain text.</p>
+
+    <div id="mode-tabs" class="{tabs_cls}">
       <button id="tab-phone" class="tab active" onclick="switchMode('phone')">Phone Number</button>
       <button id="tab-session" class="tab" onclick="switchMode('session')">Session String</button>
     </div>
 
-    <div id="step-phone">
+    <div id="step-phone" class="{start_phone_cls}">
       <label for="phone">Telegram Phone Number (with country code)</label>
-      <input id="phone" type="tel" inputmode="tel" maxlength="16" pattern="^\\+[1-9][0-9]{{6,14}}$" placeholder="+15551234567" autocomplete="tel" />
+      <input id="phone" type="tel" inputmode="tel" maxlength="16" pattern="^\\+[1-9][0-9]{{6,14}}$" placeholder="+919876543210 or +15551234567" autocomplete="tel" />
+      <div class="hint">Include full country code (e.g. +91 for India, +1 for US). Or switch to Session String if Telegram blocks datacenter SMS/OTP.</div>
       <button id="btn-send-code" class="primary" onclick="sendCode()">Send Verification Code</button>
     </div>
 
-    <div id="step-session" class="hidden">
+    <div id="step-session" class="step-pane hidden">
       <label for="session-str">Kurigram / Pyrogram Session String</label>
       <textarea id="session-str" maxlength="2048" placeholder="Paste your exported session string here..."></textarea>
       <div class="hint">Validated live against Telegram and encrypted with Fernet before saving.</div>
       <button id="btn-import-session" class="primary" onclick="importSession()">Connect with Session String</button>
     </div>
 
-    <div id="step-code" class="hidden">
+    <div id="step-code" class="{start_code_cls}">
       <label for="code">Telegram Verification Code</label>
       <input id="code" type="text" inputmode="numeric" maxlength="8" pattern="^[0-9]{{4,8}}$" placeholder="12345" autocomplete="one-time-code" />
+      <div id="code-delivery-hint" class="hint">Check the official Telegram service chat (+42777 / 777000) in your app, SMS, or email.</div>
       <button id="btn-verify-code" class="primary" onclick="verifyCode()">Verify Code</button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.5rem;margin-top:0.1rem;">
+        <button id="btn-resend-code" class="secondary hidden" onclick="resendCode()" type="button">Resend Code</button>
+        <button id="btn-use-session" class="secondary" onclick="useSessionFallback()" type="button">Use Session String</button>
+      </div>
+      <button id="btn-change-phone" class="secondary" onclick="changePhone()" type="button">Change Phone Number</button>
     </div>
 
-    <div id="step-password" class="hidden">
+    <div id="step-password" class="{start_pw_cls}">
       <label for="password">Two-Step Verification Password</label>
       <input id="password" type="password" maxlength="256" placeholder="Enter 2FA password" autocomplete="current-password" />
       <button id="btn-verify-pw" class="primary" onclick="verifyPassword()">Complete Sign-In</button>
     </div>
 
-    <div id="step-done" class="hidden">
+    <div id="step-done" class="step-pane hidden">
       <p style="color: var(--success); font-weight: 600; margin: 0;">Account connected successfully! You can close this window and return to Telegram.</p>
     </div>
 
@@ -187,15 +1161,21 @@ def render_auth_page(
     <div class="footer">
       <span id="countdown">Expires in 05:00</span> ({html.escape(expires_iso)})<br/>
       <span style="display:inline-block;margin-top:6px;">
-        Open Source at <a href="https://github.com/ArtRuntime/github-repo-backup-Telegram-bot" target="_blank" style="color:var(--accent);text-decoration:none;">GitHub</a> · Created by <a href="https://t.me/ALEX5402" target="_blank" style="color:var(--accent);text-decoration:none;">t.me/ALEX5402</a>
+        Open Source at <a href="https://github.com/ArtRuntime/github-repo-backup-Telegram-bot" target="_blank" rel="noopener noreferrer">GitHub</a> · {_render_creator_credit(admin_username, admin_name, admin_id)}
       </span>
     </div>
   </div>
 
+{_FX_CANVAS_SCRIPT}
   <script>
     const TOKEN = "{safe_token}";
     const EXPIRES_AT_MS = {expires_epoch_ms};
+    const INITIAL_STEP = {_safe_js_json(initial_step)};
+    const INITIAL_CODE_INFO = {_safe_js_json(initial_code_info)};
+    const INITIAL_NOTICE = {_safe_js_json(initial_notice)};
     let sessionEnded = false;
+    let resendTimer = null;
+    let resendNextLabel = "SMS";
 
     window.addEventListener("pageshow", function (event) {{
       if (event.persisted) window.location.reload();
@@ -239,13 +1219,76 @@ def render_auth_page(
       }});
       if (id === "step-code" || id === "step-password" || id === "step-done") {{
         document.getElementById("mode-tabs").classList.add("hidden");
+      }} else {{
+        document.getElementById("mode-tabs").classList.remove("hidden");
       }}
       if (id === "step-done") {{
         sessionEnded = true;
         clearInterval(countdownTimer);
+        clearInterval(resendTimer);
         document.getElementById("btn-cancel").classList.add("hidden");
+        if (window.__fxCelebrate) window.__fxCelebrate();
       }}
     }}
+    function setupResendButton(data) {{
+      clearInterval(resendTimer);
+      const btn = document.getElementById("btn-resend-code");
+      const hint = document.getElementById("code-delivery-hint");
+      if (hint && data && data.message) hint.textContent = data.message;
+      if (!btn) return;
+      if (!data || !data.next_type) {{
+        btn.classList.add("hidden");
+        return;
+      }}
+      resendNextLabel = String(data.next_type).replace(/_/g, " ").toUpperCase();
+      let left = Math.max(0, parseInt(data.timeout || 0, 10) || 0);
+      btn.classList.remove("hidden");
+      if (left <= 0) {{
+        btn.disabled = false;
+        btn.textContent = `Resend (${{resendNextLabel}})`;
+        return;
+      }}
+      btn.disabled = true;
+      btn.textContent = `Resend (${{left}}s)`;
+      resendTimer = setInterval(() => {{
+        left -= 1;
+        if (left <= 0 || sessionEnded) {{
+          clearInterval(resendTimer);
+          if (!sessionEnded) {{
+            btn.disabled = false;
+            btn.textContent = `Resend (${{resendNextLabel}})`;
+          }}
+        }} else {{
+          btn.textContent = `Resend (${{left}}s)`;
+        }}
+      }}, 1000);
+    }}
+    async function changePhone() {{
+      clearInterval(resendTimer);
+      clearMsg();
+      try {{ await postJson(`/auth/${{TOKEN}}/reset-phone`, {{}}); }} catch (_) {{}}
+      switchMode("phone");
+    }}
+    async function useSessionFallback() {{
+      clearInterval(resendTimer);
+      clearMsg();
+      try {{ await postJson(`/auth/${{TOKEN}}/reset-phone`, {{}}); }} catch (_) {{}}
+      switchMode("session");
+    }}
+    (function restoreInitialStep() {{
+      if (INITIAL_STEP === "awaiting_code") {{
+        showStep("step-code");
+        if (INITIAL_CODE_INFO) {{
+          setupResendButton(INITIAL_CODE_INFO);
+          if (INITIAL_CODE_INFO.message) showMsg(INITIAL_CODE_INFO.message, false);
+        }}
+      }} else if (INITIAL_STEP === "awaiting_password") {{
+        showStep("step-password");
+        showMsg(INITIAL_NOTICE || "Two-step verification is enabled. Enter your password.", false);
+      }} else if (INITIAL_NOTICE) {{
+        showMsg(INITIAL_NOTICE, true);
+      }}
+    }})();
     function switchMode(mode) {{
       clearMsg();
       document.getElementById("tab-phone").classList.toggle("active", mode === "phone");
@@ -274,13 +1317,27 @@ def render_auth_page(
         try {{
           const phone = document.getElementById("phone").value.trim();
           if (!/^\\+[1-9][0-9]{{6,14}}$/.test(phone)) {{
-            throw new Error("Enter a valid phone number with country code (e.g., +15551234567).");
+            throw new Error("Enter a valid phone number with country code (e.g., +919876543210).");
           }}
-          await postJson(`/auth/${{TOKEN}}/send-code`, {{ phone_number: phone }});
-          showMsg("Verification code sent to your Telegram app.", false);
+          const data = await postJson(`/auth/${{TOKEN}}/send-code`, {{ phone_number: phone }});
+          showMsg(data.message || "Verification code requested.", false);
           showStep("step-code");
+          setupResendButton(data);
         }} catch (e) {{ showMsg(e.message, true); }}
       }});
+    }}
+    async function resendCode() {{
+      const btn = document.getElementById("btn-resend-code");
+      const prev = btn ? btn.textContent : "Resend Code";
+      if (btn) {{ btn.disabled = true; btn.textContent = "Resending..."; }}
+      try {{
+        const data = await postJson(`/auth/${{TOKEN}}/resend-code`, {{}});
+        showMsg(data.message || "Verification code resent.", false);
+        setupResendButton(data);
+      }} catch (e) {{
+        showMsg(e.message, true);
+        if (btn) {{ btn.disabled = false; btn.textContent = prev; }}
+      }}
     }}
     async function importSession() {{
       await withBusy("btn-import-session", "Validating & Connecting...", async () => {{
@@ -357,24 +1414,26 @@ def render_error_page(message: str) -> str:
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Authentication Unavailable</title>
+{_FONT_HEAD_LINKS}
   <style>
-    body {{
-      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: #0b1120; color: #f8fafc; display: flex; align-items: center;
-      justify-content: center; min-height: 100vh; padding: 1rem;
-    }}
+{_SHARED_CSS}
     .card {{
-      max-width: 420px; background: #131c31; border: 1px solid #26334d;
-      border-radius: 16px; padding: 1.75rem; text-align: center;
+      max-width: 440px;
+      padding: 1.9rem;
+      text-align: center;
     }}
-    h1 {{ color: #f87171; font-size: 1.2rem; }}
-    p {{ color: #94a3b8; font-size: 0.9rem; }}
+    h1 {{ color: #f87171; font-size: 1.15rem; margin: 0 0 0.65rem; }}
+    p {{ color: var(--muted); font-size: 0.86rem; line-height: 1.5; margin: 0; }}
   </style>
 </head>
 <body>
-  <div class="card">
+{_BG_CANVAS_HTML}
+
+  <div class="card glass-panel" id="main-card">
     <h1>Authentication Session Unavailable</h1>
     <p>{html.escape(message)}</p>
   </div>
+
+{_FX_CANVAS_SCRIPT}
 </body>
 </html>"""

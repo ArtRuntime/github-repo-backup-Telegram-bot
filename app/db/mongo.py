@@ -235,19 +235,94 @@ class MongoStore:
         if fields:
             await self.db["auth_sessions"].update_one({"token": token}, {"$set": fields})
 
-    async def cancel_admin_auth_sessions(self, admin_id: int) -> list[str]:
-        """Invalidate any prior unused auth sessions created by this admin."""
+    async def delete_auth_session(self, token: str) -> bool:
+        res = await self.db["auth_sessions"].delete_one({"token": token})
+        return res.deleted_count > 0
+
+    async def pop_admin_auth_sessions(self, admin_id: int) -> list[AuthSession]:
+        """Remove and return any unfinished auth sessions created by this admin."""
         cursor = self.db["auth_sessions"].find(
-            {"requested_by_admin_id": admin_id, "used": False},
-            {"_id": 0, "token": 1},
+            {"requested_by_admin_id": admin_id},
+            {"_id": 0},
         )
-        tokens = [doc["token"] async for doc in cursor]
-        if tokens:
-            await self.db["auth_sessions"].update_many(
-                {"token": {"$in": tokens}},
-                {"$set": {"step": AuthSessionStep.CANCELLED.value, "used": True}},
-            )
-        return tokens
+        sessions = [AuthSession.model_validate(doc) async for doc in cursor]
+        if sessions:
+            tokens = [s.token for s in sessions]
+            await self.db["auth_sessions"].delete_many({"token": {"$in": tokens}})
+        return sessions
+
+    async def cancel_admin_auth_sessions(self, admin_id: int) -> list[str]:
+        """Remove prior auth sessions created by this admin and return their tokens."""
+        popped = await self.pop_admin_auth_sessions(admin_id)
+        return [s.token for s in popped]
+
+    async def list_active_auth_sessions(self) -> list[AuthSession]:
+        """Return currently valid, unexpired, unfinished auth sessions."""
+        now = utc_now()
+        cursor = self.db["auth_sessions"].find(
+            {
+                "used": False,
+                "expires_at": {"$gt": now},
+                "step": {
+                    "$nin": [
+                        AuthSessionStep.COMPLETED.value,
+                        AuthSessionStep.CANCELLED.value,
+                        AuthSessionStep.EXPIRED.value,
+                    ]
+                },
+            },
+            {"_id": 0},
+        )
+        return [AuthSession.model_validate(doc) async for doc in cursor]
+
+    async def list_stale_auth_sessions(
+        self, *, before_utc: Optional[datetime] = None
+    ) -> list[AuthSession]:
+        """Return expired, completed, cancelled, or used auth sessions ready for cleanup."""
+        cutoff = before_utc or utc_now()
+        cursor = self.db["auth_sessions"].find(
+            {
+                "$or": [
+                    {"used": True},
+                    {
+                        "step": {
+                            "$in": [
+                                AuthSessionStep.COMPLETED.value,
+                                AuthSessionStep.CANCELLED.value,
+                                AuthSessionStep.EXPIRED.value,
+                            ]
+                        }
+                    },
+                    {"expires_at": {"$lte": cutoff}},
+                ]
+            },
+            {"_id": 0},
+        )
+        return [AuthSession.model_validate(doc) async for doc in cursor]
+
+    async def delete_stale_auth_sessions(
+        self, *, before_utc: Optional[datetime] = None
+    ) -> int:
+        """Delete expired, completed, cancelled, or used auth sessions from MongoDB."""
+        cutoff = before_utc or utc_now()
+        res = await self.db["auth_sessions"].delete_many(
+            {
+                "$or": [
+                    {"used": True},
+                    {
+                        "step": {
+                            "$in": [
+                                AuthSessionStep.COMPLETED.value,
+                                AuthSessionStep.CANCELLED.value,
+                                AuthSessionStep.EXPIRED.value,
+                            ]
+                        }
+                    },
+                    {"expires_at": {"$lte": cutoff}},
+                ]
+            }
+        )
+        return res.deleted_count
 
     # ------------------------------------------------------------------
     # Repositories

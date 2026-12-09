@@ -7,7 +7,7 @@ import functools
 import logging
 from typing import Optional
 
-from pyrogram import Client, filters
+from pyrogram import Client, StopPropagation, filters
 from pyrogram.enums import ParseMode
 from pyrogram.errors import FloodWait, MessageNotModified
 from pyrogram.types import CallbackQuery, LinkPreviewOptions, Message
@@ -49,6 +49,8 @@ def create_bot_client(ctx: BotContext, session_string: Optional[str] = None) -> 
         async def _guarded_callback(client: Client, update, *args, **kwargs):
             try:
                 return await orig_cb(client, update, *args, **kwargs)
+            except StopPropagation:
+                raise
             except FloodWait as exc:
                 logger.warning("FloodWait (%ds) in handler %s", exc.value, orig_cb.__name__)
                 await asyncio.sleep(min(int(exc.value) + 1, 60))
@@ -83,6 +85,7 @@ def create_bot_client(ctx: BotContext, session_string: Optional[str] = None) -> 
             if acc is None:
                 return
         ctx.account_manager.resolve_relay_message(relay_key, message)
+        message.stop_propagation()
 
     register_start_menu_handlers(bot, ctx)
     register_account_handlers(bot, ctx)

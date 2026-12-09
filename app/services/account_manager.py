@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import errno
 import gc
 import html
 import logging
+import math
 import re
 import secrets
+import struct
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from pyrogram import Client
-from pyrogram.enums import ParseMode
+from pyrogram.enums import ParseMode, SentCodeType
 from pyrogram.errors import (
     AuthKeyUnregistered,
     BadRequest,
@@ -24,11 +29,16 @@ from pyrogram.errors import (
     PasswordHashInvalid,
     PhoneCodeExpired,
     PhoneCodeInvalid,
+    PhoneNumberBanned,
+    PhoneNumberFlood,
     PhoneNumberInvalid,
+    PhoneNumberUnoccupied,
     RightForbidden,
+    SendCodeUnavailable,
     SessionExpired,
     SessionPasswordNeeded,
     SessionRevoked,
+    SmsCodeCreateFailed,
     Unauthorized,
     UserBannedInChannel,
     UserDeactivated,
@@ -37,7 +47,7 @@ from pyrogram.errors import (
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.bot.permissions import check_bot_chat_permissions, format_permission_fallback_html
-from app.bot.formatters import format_archive_caption, mask_phone_number
+from app.bot.formatters import append_html_suffix_safely, format_archive_caption, mask_phone_number
 from app.db.mongo import MongoStore
 from app.models.account import (
     AccountStatus,
@@ -53,6 +63,8 @@ from app.services.github_client import GitHubClient, InsufficientStorageError
 from app.services.telegraph_service import TelegraphService
 
 logger = logging.getLogger(__name__)
+
+_TELEGRAM_BOT_RELAY_MAX_BYTES = 2000 * 1024 * 1024
 
 
 def utc_now() -> datetime:
@@ -73,6 +85,8 @@ class PendingAuthState:
     client: Client
     phone_number: Optional[str] = None
     phone_code_hash: Optional[str] = None
+    last_code_info: Optional[dict[str, Any]] = None
+    resend_available_at_ms: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -172,6 +186,21 @@ class AccountManager:
         orphans = await self._archiver.cleanup_orphaned_dirs()
         if orphans:
             logger.info("Cleaned up %d orphaned temp directory(s) from prior run.", orphans)
+
+        cleaned_auth = await self.cleanup_stale_auth_sessions()
+        if cleaned_auth:
+            logger.info("Cleaned up %d stale/unfinished auth session(s) from database.", cleaned_auth)
+
+        # Re-arm expiry timers for any unexpired auth sessions that survived restart
+        try:
+            active_sessions = await self._store.list_active_auth_sessions()
+            now = utc_now()
+            for sess in active_sessions:
+                rem_sec = max(1.0, (sess.expires_at - now).total_seconds())
+                if sess.token not in self._auth_expiry_tasks:
+                    self._schedule_auth_expiry(sess.token, rem_sec)
+        except Exception as exc:
+            logger.warning("Failed to reschedule active auth session timers: %s", exc)
 
         # Lazy-load user clients only if there are pending tasks to resume
         pending_tasks = await self._store.list_tasks_by_status([TaskStatus.PENDING], limit=500)
@@ -519,14 +548,22 @@ class AccountManager:
         purpose: AuthSessionPurpose = AuthSessionPurpose.ADD,
         target_account_id: Optional[str] = None,
     ) -> AuthSession:
-        old_tokens = await self._store.cancel_admin_auth_sessions(admin_id)
-        for old_tok in old_tokens:
-            await self._cleanup_pending_auth(old_tok)
-            old_task = self._auth_expiry_tasks.pop(old_tok, None)
+        old_sessions = await self._store.pop_admin_auth_sessions(admin_id)
+        for old_sess in old_sessions:
+            await self._cleanup_pending_auth(old_sess.token)
+            old_task = self._auth_expiry_tasks.pop(old_sess.token, None)
             if old_task and not old_task.done():
                 old_task.cancel()
-            old_sess = await self._store.get_auth_session(old_tok)
-            if old_sess and old_sess.notify_message_id:
+            if (
+                old_sess.notify_message_id
+                and not old_sess.used
+                and old_sess.step
+                not in (
+                    AuthSessionStep.COMPLETED,
+                    AuthSessionStep.CANCELLED,
+                    AuthSessionStep.EXPIRED,
+                )
+            ):
                 await self._update_auth_bot_message(
                     old_sess.notify_chat_id,
                     old_sess.notify_message_id,
@@ -546,13 +583,10 @@ class AccountManager:
             expires_at=now + timedelta(seconds=ttl_seconds),
         )
         await self._store.create_auth_session(session)
+        self._schedule_auth_expiry(token, float(ttl_seconds))
         return session
 
-    async def register_auth_message(
-        self, token: str, message_id: int, ttl_seconds: float
-    ) -> None:
-        """Bind the Telegram link message to this session and schedule automatic expiry UI cleanup."""
-        await self._store.update_auth_session(token, notify_message_id=message_id)
+    def _schedule_auth_expiry(self, token: str, ttl_seconds: float) -> None:
         prev = self._auth_expiry_tasks.pop(token, None)
         if prev and not prev.done():
             prev.cancel()
@@ -561,17 +595,20 @@ class AccountManager:
             try:
                 await asyncio.sleep(max(1.0, ttl_seconds))
                 sess = await self._store.get_auth_session(token)
-                if not sess or sess.used or sess.step in (
-                    AuthSessionStep.COMPLETED,
-                    AuthSessionStep.CANCELLED,
-                    AuthSessionStep.EXPIRED,
-                ):
-                    return
-                await self._store.update_auth_session(
-                    token, step=AuthSessionStep.EXPIRED, used=True
-                )
                 await self._cleanup_pending_auth(token)
-                if sess.notify_message_id:
+                if not sess:
+                    return
+                await self._store.delete_auth_session(token)
+                if (
+                    sess.notify_message_id
+                    and not sess.used
+                    and sess.step
+                    not in (
+                        AuthSessionStep.COMPLETED,
+                        AuthSessionStep.CANCELLED,
+                        AuthSessionStep.EXPIRED,
+                    )
+                ):
                     await self._update_auth_bot_message(
                         sess.notify_chat_id,
                         sess.notify_message_id,
@@ -588,6 +625,54 @@ class AccountManager:
         self._auth_expiry_tasks[token] = asyncio.create_task(
             _expire_after_ttl(), name=f"auth-expire-{token[:8]}"
         )
+
+    async def register_auth_message(
+        self, token: str, message_id: int, ttl_seconds: float
+    ) -> None:
+        """Bind the Telegram link message to this session and schedule automatic expiry UI cleanup."""
+        await self._store.update_auth_session(token, notify_message_id=message_id)
+        self._schedule_auth_expiry(token, ttl_seconds)
+
+    async def cleanup_stale_auth_sessions(self) -> int:
+        """Delete expired or finished login sessions from MongoDB and close any orphaned clients."""
+        try:
+            stale = await self._store.list_stale_auth_sessions()
+        except Exception as exc:
+            logger.debug("Could not list stale auth sessions: %s", exc)
+            return 0
+
+        for sess in stale:
+            task = self._auth_expiry_tasks.pop(sess.token, None)
+            if task and not task.done():
+                task.cancel()
+            await self._cleanup_pending_auth(sess.token)
+            if (
+                sess.notify_message_id
+                and not sess.used
+                and sess.step
+                not in (
+                    AuthSessionStep.COMPLETED,
+                    AuthSessionStep.CANCELLED,
+                    AuthSessionStep.EXPIRED,
+                )
+            ):
+                await self._update_auth_bot_message(
+                    sess.notify_chat_id,
+                    sess.notify_message_id,
+                    "⏱️ <b>Login session expired.</b>\n"
+                    "Use /adduseraccount to generate a new link.",
+                )
+
+        if not stale:
+            return 0
+        try:
+            deleted = await self._store.delete_stale_auth_sessions()
+            if deleted:
+                logger.info("Cleaned up %d stale auth session(s) from MongoDB.", deleted)
+            return deleted
+        except Exception as exc:
+            logger.warning("Failed deleting stale auth sessions: %s", exc)
+            return 0
 
     async def _update_auth_bot_message(
         self, chat_id: int, message_id: int, text: str
@@ -622,16 +707,73 @@ class AccountManager:
             AuthSessionStep.CANCELLED,
             AuthSessionStep.EXPIRED,
         ):
+            await self._cleanup_pending_auth(token)
+            await self._store.delete_auth_session(token)
             raise AuthFlowError("This authentication link has already been used or cancelled.")
         if session.expires_at <= utc_now():
-            await self._store.update_auth_session(
-                token, step=AuthSessionStep.EXPIRED, used=True
-            )
             await self._cleanup_pending_auth(token)
+            await self._store.delete_auth_session(token)
+            if session.notify_message_id:
+                await self._update_auth_bot_message(
+                    session.notify_chat_id,
+                    session.notify_message_id,
+                    "⏱️ <b>Login session expired.</b>\nUse /adduseraccount to generate a new link.",
+                )
             raise AuthFlowError("Authentication session has expired. Request a new link from the bot.")
         return session
 
-    async def auth_send_code(self, token: str, phone_number: str) -> dict[str, str]:
+    @staticmethod
+    def _describe_sent_code(sent: Any, masked_phone: str) -> dict[str, Any]:
+        code_type = getattr(sent, "type", None)
+        next_type_enum = getattr(sent, "next_type", None)
+        timeout = getattr(sent, "timeout", None)
+        delivery = code_type.name.lower() if hasattr(code_type, "name") else str(code_type or "unknown")
+        next_type = (
+            next_type_enum.name.lower()
+            if hasattr(next_type_enum, "name")
+            else (str(next_type_enum) if next_type_enum else None)
+        )
+
+        msg_map = {
+            SentCodeType.APP: (
+                f"Code sent to {masked_phone} inside your Telegram app "
+                "(check the official Telegram service chat +42777 / 777000, not SMS)."
+            ),
+            SentCodeType.SMS: f"Verification code sent via SMS to {masked_phone}.",
+            SentCodeType.CALL: f"Telegram is calling {masked_phone} to read out the verification code.",
+            SentCodeType.FLASH_CALL: f"Telegram placed a flash verification call to {masked_phone}.",
+            SentCodeType.MISSED_CALL: f"Telegram placed a missed verification call to {masked_phone}.",
+            SentCodeType.EMAIL_CODE: (
+                f"Verification code for {masked_phone} was sent to your Telegram Login Email "
+                "(not Telegram chat). Check your email inbox/spam."
+            ),
+            SentCodeType.FRAGMENT_SMS: (
+                f"Verification code for {masked_phone} was sent via Fragment (check fragment.com)."
+            ),
+            SentCodeType.FIREBASE_SMS: (
+                "Telegram required official Android Firebase attestation, which cannot run on a web login. "
+                "Try Resend Code once unlocked or use the Session String tab instead."
+            ),
+            SentCodeType.SETUP_EMAIL_REQUIRED: (
+                "Telegram requires setting up a login email in your official Telegram app first, "
+                "or connect using the Session String tab."
+            ),
+        }
+        message = msg_map.get(
+            code_type,
+            f"Verification code requested for {masked_phone} (delivery: {delivery}).",
+        )
+        return {
+            "status": "code_sent",
+            "step": AuthSessionStep.AWAITING_CODE.value,
+            "delivery_type": delivery,
+            "next_type": next_type,
+            "timeout": int(timeout) if isinstance(timeout, int) and timeout > 0 else 0,
+            "masked_phone": masked_phone,
+            "message": message,
+        }
+
+    async def auth_send_code(self, token: str, phone_number: str) -> dict[str, Any]:
         await self._validate_auth_session(token)
         cleaned_phone = phone_number.strip().replace(" ", "").replace("-", "")
         if not re.match(r"^\+[1-9]\d{6,14}$", cleaned_phone):
@@ -655,16 +797,106 @@ class AccountManager:
                 sent = await client.send_code(cleaned_phone)
                 pending.phone_code_hash = sent.phone_code_hash
                 await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_CODE)
-                return {"status": "code_sent", "step": AuthSessionStep.AWAITING_CODE.value}
+                info = self._describe_sent_code(sent, mask_phone_number(cleaned_phone))
+                pending.last_code_info = dict(info)
+                pending.resend_available_at_ms = int(time.time() * 1000) + int(info["timeout"]) * 1000
+                dc_id = getattr(getattr(client, "session", None), "dc_id", "?")
+                logger.info(
+                    "Telegram auth code sent (dc=%s, delivery=%s, next=%s, timeout=%ss).",
+                    dc_id,
+                    info["delivery_type"],
+                    info["next_type"],
+                    info["timeout"],
+                )
+                return info
             except PhoneNumberInvalid as exc:
                 await self._cleanup_pending_auth(token)
-                raise AuthFlowError("Invalid Telegram phone number.") from exc
+                raise AuthFlowError("Invalid Telegram phone number. Verify country code and digits.") from exc
+            except PhoneNumberUnoccupied as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("No Telegram account exists for this phone number.") from exc
+            except PhoneNumberBanned as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("This Telegram phone number is banned.") from exc
+            except PhoneNumberFlood as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError(
+                    "Too many login attempts for this number. Wait before retrying or use Session String."
+                ) from exc
+            except (SendCodeUnavailable, SmsCodeCreateFailed) as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError(
+                    "Telegram could not send an SMS/App code to this number right now. "
+                    "Use the Session String tab instead."
+                ) from exc
             except FloodWait as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(f"Telegram rate limit: please wait {exc.value} seconds.") from exc
             except Exception as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(f"Failed to send verification code: {type(exc).__name__}") from exc
+
+    async def auth_resend_code(self, token: str) -> dict[str, Any]:
+        await self._validate_auth_session(token)
+        pending = self._pending_auth.get(token)
+        if not pending or not pending.phone_number or not pending.phone_code_hash:
+            raise AuthFlowError("No active verification request. Please enter your phone number first.")
+
+        async with pending.lock:
+            try:
+                sent = await pending.client.resend_code(
+                    pending.phone_number,
+                    pending.phone_code_hash,
+                )
+                pending.phone_code_hash = sent.phone_code_hash
+                info = self._describe_sent_code(sent, mask_phone_number(pending.phone_number))
+                pending.last_code_info = dict(info)
+                pending.resend_available_at_ms = int(time.time() * 1000) + int(info["timeout"]) * 1000
+                logger.info(
+                    "Telegram auth code resent (delivery=%s, next=%s, timeout=%ss).",
+                    info["delivery_type"],
+                    info["next_type"],
+                    info["timeout"],
+                )
+                return info
+            except FloodWait as exc:
+                raise AuthFlowError(f"Please wait {exc.value} seconds before resending.") from exc
+            except (SendCodeUnavailable, SmsCodeCreateFailed, BadRequest) as exc:
+                raise AuthFlowError(
+                    f"Resend unavailable ({type(exc).__name__}). Try the Session String tab instead."
+                ) from exc
+
+    async def get_auth_ui_state(self, token: str, session: AuthSession) -> dict[str, Any]:
+        """Return safe current UI step & resend metadata so browser reloads preserve progress."""
+        pending = self._pending_auth.get(token)
+        if session.step == AuthSessionStep.AWAITING_CODE:
+            if pending and pending.phone_code_hash:
+                info = dict(pending.last_code_info or {})
+                rem_ms = max(0, pending.resend_available_at_ms - int(time.time() * 1000))
+                info["timeout"] = math.ceil(rem_ms / 1000) if rem_ms > 0 else 0
+                return {"step": AuthSessionStep.AWAITING_CODE.value, "code_info": info}
+            await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PHONE)
+            return {
+                "step": AuthSessionStep.AWAITING_PHONE.value,
+                "notice": "Session was reset after a server restart. Enter your phone number to request a new code.",
+            }
+        if session.step == AuthSessionStep.AWAITING_PASSWORD:
+            if pending and pending.client:
+                return {
+                    "step": AuthSessionStep.AWAITING_PASSWORD.value,
+                    "notice": "Two-step verification is enabled. Enter your password.",
+                }
+            await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PHONE)
+            return {
+                "step": AuthSessionStep.AWAITING_PHONE.value,
+                "notice": "Session was reset after a server restart. Please sign in again.",
+            }
+        return {"step": session.step.value}
+
+    async def reset_auth_to_phone(self, token: str) -> None:
+        await self._validate_auth_session(token)
+        await self._cleanup_pending_auth(token)
+        await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PHONE)
 
     async def auth_verify_code(self, token: str, phone_code: str) -> dict[str, str]:
         session = await self._validate_auth_session(token)
@@ -704,35 +936,69 @@ class AccountManager:
             account = await self._finalize_auth(session, pending)
             return {"status": "completed", "account_id": account.account_id}
 
-    async def auth_import_session_string(self, token: str, session_string: str) -> dict[str, str]:
-        """Authenticate directly using a Kurigram/Pyrogram session string via the secure web UI."""
-        session = await self._validate_auth_session(token)
+    @staticmethod
+    def _precheck_session_string(session_string: str) -> str:
         cleaned = session_string.strip()
         if not re.match(r"^[A-Za-z0-9_=-]{50,2048}$", cleaned):
             raise AuthFlowError("Invalid session string format.")
+        try:
+            padded = cleaned + "=" * (-len(cleaned) % 4)
+            raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise AuthFlowError("Invalid Kurigram/Pyrogram session string encoding.") from exc
+        if len(raw) < 260:
+            raise AuthFlowError(
+                "Invalid Kurigram/Pyrogram session string (truncated or wrong library format)."
+            )
+        return cleaned
+
+    async def auth_import_session_string(self, token: str, session_string: str) -> dict[str, str]:
+        """Validate a Kurigram/Pyrogram session string live against Telegram before adding."""
+        session = await self._validate_auth_session(token)
+        cleaned = self._precheck_session_string(session_string)
 
         await self._cleanup_pending_auth(token)
-        client = Client(
-            name=f"auth_str_{secrets.token_hex(6)}",
-            api_id=self._api_id,
-            api_hash=self._api_hash,
-            session_string=cleaned,
-            in_memory=True,
-            no_updates=True,
-        )
+        try:
+            client = Client(
+                name=f"auth_str_{secrets.token_hex(6)}",
+                api_id=self._api_id,
+                api_hash=self._api_hash,
+                session_string=cleaned,
+                in_memory=True,
+                no_updates=True,
+            )
+        except Exception as exc:
+            raise AuthFlowError(f"Invalid session string format ({type(exc).__name__}).") from exc
+
         pending = PendingAuthState(token=token, client=client)
         self._pending_auth[token] = pending
 
         async with pending.lock:
             try:
-                await client.connect()
-                await client.get_me()
+                await asyncio.wait_for(client.connect(), timeout=15)
+                me = await asyncio.wait_for(client.get_me(), timeout=15)
             except (AuthKeyUnregistered, SessionExpired, SessionRevoked, UserDeactivated, Unauthorized) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(f"Session string is invalid or revoked ({type(exc).__name__}).") from exc
+            except (binascii.Error, struct.error, ValueError) as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("Invalid Kurigram/Pyrogram session string structure.") from exc
+            except TimeoutError as exc:
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("Timed out validating session string with Telegram. Please try again.") from exc
             except Exception as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(f"Failed to validate session string: {type(exc).__name__}") from exc
+
+            if not me or not getattr(me, "id", None):
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("Session string did not return a valid Telegram account.")
+            if getattr(me, "is_bot", False):
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("This session string belongs to a Telegram bot, not a user account.")
+            if getattr(me, "is_deleted", False):
+                await self._cleanup_pending_auth(token)
+                raise AuthFlowError("This Telegram user account is deleted.")
 
             account = await self._finalize_auth(session, pending)
             return {"status": "completed", "account_id": account.account_id}
@@ -758,48 +1024,13 @@ class AccountManager:
             account = await self._finalize_auth(session, pending)
             return {"status": "completed", "account_id": account.account_id}
 
-    async def auth_import_session_string(self, token: str, session_string: str) -> dict[str, str]:
-        """Authenticate directly using a Kurigram/Pyrogram session string via the secure web UI."""
-        session = await self._validate_auth_session(token)
-        cleaned = session_string.strip()
-        if not re.match(r"^[A-Za-z0-9_=-]{50,2048}$", cleaned):
-            raise AuthFlowError("Invalid session string format.")
-
-        await self._cleanup_pending_auth(token)
-        client = Client(
-            name=f"auth_str_{secrets.token_hex(6)}",
-            api_id=self._api_id,
-            api_hash=self._api_hash,
-            session_string=cleaned,
-            in_memory=True,
-            no_updates=True,
-        )
-        pending = PendingAuthState(token=token, client=client)
-        self._pending_auth[token] = pending
-
-        async with pending.lock:
-            try:
-                await client.connect()
-                await client.get_me()
-            except (AuthKeyUnregistered, SessionExpired, SessionRevoked, UserDeactivated, Unauthorized) as exc:
-                await self._cleanup_pending_auth(token)
-                raise AuthFlowError(f"Session string is invalid or revoked ({type(exc).__name__}).") from exc
-            except Exception as exc:
-                await self._cleanup_pending_auth(token)
-                raise AuthFlowError(f"Failed to validate session string: {type(exc).__name__}") from exc
-
-            account = await self._finalize_auth(session, pending)
-            return {"status": "completed", "account_id": account.account_id}
-
     async def cancel_auth_session(self, token: str, *, edit_bot_message: bool = True) -> None:
         task = self._auth_expiry_tasks.pop(token, None)
         if task and not task.done():
             task.cancel()
         sess = await self._store.get_auth_session(token)
         await self._cleanup_pending_auth(token)
-        await self._store.update_auth_session(
-            token, step=AuthSessionStep.CANCELLED, used=True
-        )
+        await self._store.delete_auth_session(token)
         if edit_bot_message and sess and sess.notify_message_id:
             await self._update_auth_bot_message(
                 sess.notify_chat_id,
@@ -821,12 +1052,6 @@ class AccountManager:
         task = self._auth_expiry_tasks.pop(session.token, None)
         if task and not task.done():
             task.cancel()
-        if session.notify_message_id:
-            await self._update_auth_bot_message(
-                session.notify_chat_id,
-                session.notify_message_id,
-                "✅ <b>Login session completed.</b>",
-            )
         try:
             me = await pending.client.get_me()
             raw_session_string = await pending.client.export_session_string()
@@ -850,14 +1075,10 @@ class AccountManager:
                 else existing
             )
             if not target:
-                await self._store.update_auth_session(
-                    session.token, step=AuthSessionStep.CANCELLED, used=True
-                )
+                await self._store.delete_auth_session(session.token)
                 raise AuthFlowError("Target account for reauthentication was not found.")
             if target.telegram_user_id != me.id:
-                await self._store.update_auth_session(
-                    session.token, step=AuthSessionStep.CANCELLED, used=True
-                )
+                await self._store.delete_auth_session(session.token)
                 raise AuthFlowError(
                     "Authenticated Telegram user does not match the account being reauthenticated."
                 )
@@ -877,9 +1098,13 @@ class AccountManager:
             )
             updated = await self._store.get_account(target.account_id)
             assert updated is not None
-            await self._store.update_auth_session(
-                session.token, step=AuthSessionStep.COMPLETED, used=True
-            )
+            await self._store.delete_auth_session(session.token)
+            if session.notify_message_id:
+                await self._update_auth_bot_message(
+                    session.notify_chat_id,
+                    session.notify_message_id,
+                    "✅ <b>Login session completed.</b>",
+                )
             await self._start_account_runtime(updated)
             resumed_count = await self._enqueue_pending_tasks_for_account(updated.account_id)
             if self._notify_admin:
@@ -893,9 +1118,7 @@ class AccountManager:
 
         # ADD purpose
         if existing is not None:
-            await self._store.update_auth_session(
-                session.token, step=AuthSessionStep.CANCELLED, used=True
-            )
+            await self._store.delete_auth_session(session.token)
             raise DuplicateAccountError(
                 f"This Telegram account ({display_name}) is already connected as {existing.account_id}."
             )
@@ -918,9 +1141,13 @@ class AccountManager:
             last_successful_connection=now,
         )
         await self._store.create_account(account)
-        await self._store.update_auth_session(
-            session.token, step=AuthSessionStep.COMPLETED, used=True
-        )
+        await self._store.delete_auth_session(session.token)
+        if session.notify_message_id:
+            await self._update_auth_bot_message(
+                session.notify_chat_id,
+                session.notify_message_id,
+                "✅ <b>Login session completed.</b>",
+            )
         await self._start_account_runtime(account)
         queued_count = await self._enqueue_pending_tasks_for_account(account.account_id)
 
@@ -1148,11 +1375,23 @@ class AccountManager:
                     )
                     skipped_large_count = len(skipped)
 
+            eff_split_enabled = repo.archive_settings.split_enabled
+            eff_split_size_mb = repo.archive_settings.split_size_mb
+            if not eff_split_enabled and zip_path.exists() and zip_path.stat().st_size > _TELEGRAM_BOT_RELAY_MAX_BYTES:
+                logger.warning(
+                    "Archive for %s@%s exceeds Telegram's 2000 MiB bot-relay limit; enabling automatic %d MB splitting.",
+                    repo.full_name,
+                    task.short_sha,
+                    min(eff_split_size_mb, 1800),
+                )
+                eff_split_enabled = True
+                eff_split_size_mb = min(eff_split_size_mb, 1800)
+
             prepared = await self._archiver.prepare_archive(
                 zip_path,
                 filename,
-                split_enabled=repo.archive_settings.split_enabled,
-                split_size_mb=repo.archive_settings.split_size_mb,
+                split_enabled=eff_split_enabled,
+                split_size_mb=eff_split_size_mb,
             )
             telegraph_url = commit.telegraph_url
             if (
@@ -1198,15 +1437,37 @@ class AccountManager:
             loop = asyncio.get_running_loop()
 
             for idx, part_path in enumerate(prepared.upload_paths, start=1):
-                part_caption = (
-                    caption
-                    if prepared.part_count == 1
-                    else f"{caption}\n\nPart {idx}/{prepared.part_count}"
+                part_suffix = (
+                    f"\n\n<b>Part {idx}/{prepared.part_count}</b>"
+                    if prepared.part_count > 1
+                    else ""
                 )
+                part_caption = append_html_suffix_safely(caption, part_suffix, max_len=1024)
                 relay_key = f"{task_id}_{idx}_{secrets.token_hex(4)}"
                 fut = loop.create_future()
                 self._relay_futures[relay_key] = fut
                 bot_msg = None
+                last_progress_ts = 0.0
+
+                async def _on_upload_progress(current: int, total: int, part_idx: int = idx) -> None:
+                    nonlocal last_progress_ts
+                    now_mono = time.monotonic()
+                    if now_mono - last_progress_ts < 3.0 and current < total:
+                        return
+                    last_progress_ts = now_mono
+                    pct = int((current / total) * 100) if total > 0 else 0
+                    label = (
+                        f"Uploading {prepared.filename} Part {part_idx}/{prepared.part_count} ({pct}%)"
+                        if prepared.part_count > 1
+                        else f"Uploading {prepared.filename} ({pct}%)"
+                    )
+                    runtime.active_tasks[task_id] = label
+
+                runtime.active_tasks[task_id] = (
+                    f"Uploading {prepared.filename} Part {idx}/{prepared.part_count}"
+                    if prepared.part_count > 1
+                    else f"Uploading {prepared.filename}"
+                )
                 try:
                     # 1. User account uploads the file once to the bot's PM
                     await self._send_document_with_floodwait(
@@ -1216,8 +1477,9 @@ class AccountManager:
                         file_name=part_path.name,
                         caption=f"__RELAY__:{relay_key}",
                         disable_notification=True,
+                        progress=_on_upload_progress,
                     )
-                    bot_msg = await asyncio.wait_for(fut, timeout=90)
+                    bot_msg = await asyncio.wait_for(fut, timeout=180)
                     if not getattr(bot_msg, "document", None):
                         raise RuntimeError("Relayed message did not contain a document.")
 
@@ -1229,7 +1491,7 @@ class AccountManager:
                             chat_id=chat_id,
                             file_path=file_id,
                             file_name=part_path.name,
-                            caption=part_caption[:1024],
+                            caption=part_caption,
                             disable_notification=not repo.archive_settings.notify_on_upload,
                         )
                         if dest_msg:
@@ -1242,29 +1504,39 @@ class AccountManager:
                         except Exception:
                             pass
 
+                if prepared.part_count > 1:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
             if prepared.part_count > 1:
                 script_path = self._archiver.create_merge_script(
                     task_id=task_id,
                     filename=prepared.filename,
                     part_count=prepared.part_count,
                     expected_sha256=prepared.sha256_checksum,
+                    expected_size_bytes=prepared.total_size_bytes,
                 )
                 script_caption = (
-                    f"<b>Merge Script for</b> <code>{prepared.filename}</code>\n"
-                    f"Download all {prepared.part_count} parts into the same folder and run:\n"
-                    f"<code>python {script_path.name}</code>"
+                    f"<b>Merge Script for</b> <code>{html.escape(prepared.filename)}</code>\n"
+                    f"Download all {prepared.part_count} parts and this script into the same folder and run:\n"
+                    f"<code>python {html.escape(script_path.name)}</code>"
                 )
+                script_file_id: Optional[str] = None
                 for chat_id in valid_chat_ids:
                     script_msg = await self._send_document_with_floodwait(
                         self._bot_client,
                         chat_id=chat_id,
-                        file_path=str(script_path),
+                        file_path=script_file_id or str(script_path),
                         file_name=script_path.name,
                         caption=script_caption[:1024],
                         disable_notification=not repo.archive_settings.notify_on_upload,
                     )
                     if script_msg:
                         sent_messages[str(chat_id)].append(script_msg.id)
+                        if not script_file_id and getattr(script_msg, "document", None):
+                            script_file_id = script_msg.document.file_id
 
             await self._store.update_task_fields(
                 task_id,
@@ -1404,13 +1676,14 @@ class AccountManager:
     async def _send_document_with_floodwait(
         client: Client,
         *,
-        chat_id: int,
+        chat_id: int | str,
         file_path: str,
         file_name: str,
         caption: str,
         disable_notification: bool,
+        progress: Optional[Callable[..., object]] = None,
     ):
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 return await client.send_document(
                     chat_id=chat_id,
@@ -1420,11 +1693,18 @@ class AccountManager:
                     parse_mode=ParseMode.HTML,
                     force_document=True,
                     disable_notification=disable_notification,
+                    progress=progress,
                 )
             except FloodWait as exc:
-                wait_seconds = min(int(exc.value) + 1, 300)
+                wait_seconds = min(int(exc.value) + 1, 600)
                 logger.warning("FloodWait %ds on send_document; sleeping.", wait_seconds)
                 await asyncio.sleep(wait_seconds)
-                if attempt == 2:
+                if attempt == 4:
                     raise
+            except (TimeoutError, ConnectionError) as exc:
+                if attempt >= 2:
+                    raise
+                delay = 3 * (attempt + 1)
+                logger.warning("Transient %s on send_document (%s); retrying in %ds.", type(exc).__name__, file_name, delay)
+                await asyncio.sleep(delay)
         return None
