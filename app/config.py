@@ -2,12 +2,32 @@
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Optional
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_temp_dir() -> str:
+    """Choose a temp directory on the filesystem with the most free space.
+
+    Container hosts often mount `/tmp` as a small tmpfs (e.g. 256 MB) while the
+    working directory sits on the persistent multi-GB volume. Prefer
+    `./tmp/github_archiver` whenever the working directory has more free space.
+    """
+    sys_tmp = Path(tempfile.gettempdir()) / "github_archiver"
+    cwd_tmp = Path.cwd() / "tmp" / "github_archiver"
+    try:
+        sys_free = shutil.disk_usage(sys_tmp.parent).free
+        cwd_free = shutil.disk_usage(Path.cwd()).free
+        if cwd_free > sys_free:
+            return str(cwd_tmp)
+    except OSError:
+        pass
+    return str(sys_tmp)
 
 
 class Settings(BaseSettings):
@@ -57,15 +77,30 @@ class Settings(BaseSettings):
 
     host: str = Field(default="0.0.0.0")
     port: int = Field(default=8000, ge=1, le=65535)
-    temp_dir: str = Field(
-        default_factory=lambda: str(Path(tempfile.gettempdir()) / "github_archiver")
-    )
+    temp_dir: str = Field(default_factory=_default_temp_dir)
     log_level: str = Field(default="INFO")
 
     @field_validator("public_base_url")
     @classmethod
     def _strip_trailing_slash(cls, v: str) -> str:
         return v.rstrip("/")
+
+    @field_validator("temp_dir")
+    @classmethod
+    def _prefer_larger_disk_for_system_tmp(cls, v: str) -> str:
+        """Avoid small container tmpfs mounts (e.g. 256 MB /tmp) when cwd has more space."""
+        sys_default = str(Path(tempfile.gettempdir()) / "github_archiver")
+        if v.rstrip("/\\") in {sys_default.rstrip("/\\"), "/tmp/github_archiver"}:
+            try:
+                target = Path(v).parent
+                check_path = target if target.exists() else Path.cwd()
+                sys_free = shutil.disk_usage(check_path).free
+                cwd_free = shutil.disk_usage(Path.cwd()).free
+                if sys_free < 512 * 1024 * 1024 and cwd_free > sys_free:
+                    return str(Path.cwd() / "tmp" / "github_archiver")
+            except OSError:
+                pass
+        return v
 
     def parsed_initial_admin_ids(self) -> list[int]:
         """Parse comma-separated initial admin IDs into integers."""

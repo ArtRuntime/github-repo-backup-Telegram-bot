@@ -195,6 +195,59 @@ class MonitorService:
 
             return total_queued
 
+    async def upload_latest_commits(self, repo_id: str) -> int:
+        """Force-enqueue the latest commit of each monitored branch for upload.
+
+        Unlike `sync_repository`, this re-uploads the latest commit even if that
+        commit SHA was already archived previously.
+        """
+        lock = self._get_lock(repo_id)
+        async with lock:
+            repo = await self._store.get_repository(repo_id)
+            if not repo:
+                return 0
+
+            repo = await self._verify_or_update_repo_identity(repo)
+            if repo is None:
+                return 0
+
+            branches = list(repo.monitored_branches) or [repo.default_branch]
+            total_queued = 0
+            now = utc_now()
+            for branch in branches:
+                try:
+                    commits_page, new_etag, _status = await self._github.list_commits(
+                        repo.owner,
+                        repo.name,
+                        branch,
+                        per_page=1,
+                        page=1,
+                        provider=repo.provider.value,
+                        host_url=repo.host_url,
+                    )
+                    if not commits_page:
+                        continue
+                    head_sha = commits_page[0]["sha"]
+                    if await self._process_detected_commit(repo, branch, head_sha, force=True):
+                        total_queued += 1
+                    st = repo.branch_states.get(branch) or BranchState(branch_name=branch)
+                    st.last_sha = head_sha
+                    st.last_checked_at = now
+                    st.initial_sync_completed = True
+                    if new_etag:
+                        st.etag = new_etag
+                    await self._store.update_branch_state(repo.repo_id, branch, st)
+                except GitHubNotFoundError:
+                    logger.warning("Branch '%s' not found in %s.", branch, repo.full_name)
+                except GitHubRateLimitError:
+                    raise
+                except GitHubError as exc:
+                    logger.warning("GitHub error fetching latest for %s@%s: %s", repo.full_name, branch, exc)
+                except Exception as exc:
+                    logger.exception("Unexpected error fetching latest for %s@%s: %s", repo.full_name, branch, exc)
+
+            return total_queued
+
     async def _verify_or_update_repo_identity(
         self, repo: RepositoryConfig
     ) -> Optional[RepositoryConfig]:

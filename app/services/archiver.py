@@ -193,7 +193,8 @@ class ArchiverService:
                 return
             if not logged:
                 logger.warning(
-                    "Low disk space (%.1f MB free < %.1f MB required); waiting for storage to free up.",
+                    "Low disk space at %s (%.1f MB free < %.1f MB required); waiting for storage to free up.",
+                    self._temp_dir,
                     free_mb,
                     min_free_mb,
                 )

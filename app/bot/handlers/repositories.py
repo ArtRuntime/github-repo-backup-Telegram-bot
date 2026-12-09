@@ -444,6 +444,47 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 f"{queued} new commit(s) queued.",
                 reply_markup=back_to_menu_keyboard(f"repo:view:{repo_id}"),
             )
+        elif action == "upload_latest" and repo:
+            if not repo.destination_chat_ids:
+                await query.answer("No destination chats configured for this repository.", show_alert=True)
+                return
+            await query.answer("Queuing latest commit upload...")
+            await safe_edit_or_reply(
+                query,
+                f"{e(':hourglass_not_done:')} Fetching latest commit for <b>{html.escape(repo.full_name)}</b> "
+                f"and queuing async upload...",
+                reply_markup=back_to_menu_keyboard(f"repo:view:{repo_id}"),
+            )
+
+            async def _run_upload_latest() -> None:
+                try:
+                    queued = await ctx.monitor.upload_latest_commits(repo_id)
+                    if queued > 0:
+                        msg = (
+                            f"{e(':outbox_tray:')} Queued <b>{queued}</b> latest commit upload(s) for "
+                            f"<b>{html.escape(repo.full_name)}</b>.\n"
+                            f"Downloads and Telegram uploads are running asynchronously in the background."
+                        )
+                    else:
+                        msg = (
+                            f"{e(':warning:')} No latest commit could be queued for "
+                            f"<b>{html.escape(repo.full_name)}</b> (branch empty, filtered, or repo unavailable)."
+                        )
+                except Exception as exc:
+                    msg = (
+                        f"{e(':cross_mark:')} Failed to queue latest commit for "
+                        f"<b>{html.escape(repo.full_name)}</b>: <code>{html.escape(str(exc))}</code>"
+                    )
+                try:
+                    await safe_edit_or_reply(
+                        query,
+                        msg,
+                        reply_markup=back_to_menu_keyboard(f"repo:view:{repo_id}"),
+                    )
+                except Exception:
+                    pass
+
+            asyncio.create_task(_run_upload_latest(), name=f"upload-latest-{repo_id}")
         elif action == "edit" and repo:
             await query.answer()
             await _send_repo_edit_menu(query, ctx, repo_id)
@@ -1307,13 +1348,16 @@ async def _send_repo_detail(target: Message | CallbackQuery, ctx: BotContext, re
         [
             [
                 InlineKeyboardButton(f"{e(':arrows_counterclockwise:')} Sync Now", callback_data=f"repo:sync:{repo_id}"),
-                InlineKeyboardButton(toggle_label, callback_data=f"repo:toggle:{repo_id}"),
+                InlineKeyboardButton(f"{e(':outbox_tray:')} Upload Latest", callback_data=f"repo:upload_latest:{repo_id}"),
             ],
             [
+                InlineKeyboardButton(toggle_label, callback_data=f"repo:toggle:{repo_id}"),
                 InlineKeyboardButton(f"{e(':gear:')} Edit Settings", callback_data=f"repo:edit:{repo_id}"),
-                InlineKeyboardButton(f"{e(':wastebasket:')} Remove", callback_data=f"repo:remove:{repo_id}"),
             ],
-            [InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data="menu:repos:0")],
+            [
+                InlineKeyboardButton(f"{e(':wastebasket:')} Remove", callback_data=f"repo:remove:{repo_id}"),
+                InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data="menu:repos:0"),
+            ],
         ]
     )
     await safe_edit_or_reply(target, text, reply_markup=kb)
