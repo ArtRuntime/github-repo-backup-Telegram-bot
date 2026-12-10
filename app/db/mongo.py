@@ -11,7 +11,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.models.account import AccountStatus, AuthClientType, AuthSession, AuthSessionStep, TelegramAccount
 from app.models.commit import CommitInfo
-from app.models.repository import BranchState, RepositoryConfig
+from app.models.repository import BranchState, RepositoryConfig, normalize_branch_states
 from app.models.settings import AppSettings, WizardState
 from app.models.task import ArchiveRecord, TaskStatus, UploadTask
 
@@ -363,11 +363,17 @@ class MongoStore:
         )
 
     async def update_branch_state(self, repo_id: str, branch_name: str, state: BranchState) -> None:
+        doc = await self.db["repositories"].find_one(
+            {"repo_id": repo_id},
+            {"_id": 0, "branch_states": 1},
+        )
+        branch_states = normalize_branch_states((doc or {}).get("branch_states") or {})
+        branch_states[branch_name] = state.model_dump()
         await self.db["repositories"].update_one(
             {"repo_id": repo_id},
             {
                 "$set": {
-                    f"branch_states.{branch_name}": state.model_dump(),
+                    "branch_states": branch_states,
                     "updated_at": utc_now(),
                 }
             },

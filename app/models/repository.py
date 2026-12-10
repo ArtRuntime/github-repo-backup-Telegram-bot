@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now() -> datetime:
@@ -171,6 +171,34 @@ class BranchState(BaseModel):
     )
 
 
+def normalize_branch_states(raw: Any) -> dict[str, Any]:
+    """Flatten nested branch_states dicts caused by dotted branch names in MongoDB (e.g. '16.0')."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+
+    def _walk(node: Any, prefix: str) -> None:
+        if isinstance(node, BranchState):
+            out[node.branch_name or prefix] = node
+            return
+        if not isinstance(node, dict):
+            return
+        if "branch_name" in node or "initial_sync_completed" in node or "last_sha" in node:
+            entry = dict(node)
+            bname = entry.get("branch_name") or prefix
+            if bname:
+                entry["branch_name"] = bname
+                out[bname] = entry
+            return
+        for k, v in node.items():
+            next_prefix = f"{prefix}.{k}" if prefix else str(k)
+            _walk(v, next_prefix)
+
+    for k, v in raw.items():
+        _walk(v, str(k))
+    return out
+
+
 class RepositoryConfig(BaseModel):
     """Monitored Git repository configuration stored in MongoDB."""
 
@@ -209,3 +237,11 @@ class RepositoryConfig(BaseModel):
     added_by_admin_id: int
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _repair_dotted_branch_states(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "branch_states" in data:
+            data = dict(data)
+            data["branch_states"] = normalize_branch_states(data.get("branch_states"))
+        return data

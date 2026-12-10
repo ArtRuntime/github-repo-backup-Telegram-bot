@@ -10,7 +10,17 @@ from typing import Any, Optional
 
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestChat,
+    KeyboardButtonRequestUsers,
+    Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 
 from app.bot.context import BotContext, safe_edit_or_reply
 from app.bot.permissions import check_bot_chat_permissions, format_permission_fallback_html
@@ -64,10 +74,10 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             return
 
         repo_input = parts[1].strip()
-        dest_chat_id = message.chat.id
+        explicit_chat_id: int | None = None
         if len(parts) >= 3:
             try:
-                dest_chat_id = int(parts[2].strip())
+                explicit_chat_id = int(parts[2].strip())
             except ValueError:
                 await safe_edit_or_reply(
                     message,
@@ -102,21 +112,15 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             return
 
         app_settings = await ctx.store.get_settings()
-        default_acc = await ctx.store.get_default_account()
         default_branch = meta.get("default_branch") or "main"
         uid = message.from_user.id
-        confirm_id = secrets.token_hex(4)
-        ttl_seconds = 120
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
 
         state = WizardState(
             user_id=uid,
             chat_id=message.chat.id,
             wizard_type="quick_addrepo",
-            step="awaiting_yes_confirm",
+            step="awaiting_quick_chat" if explicit_chat_id is None else "awaiting_yes_confirm",
             data={
-                "confirm_id": confirm_id,
-                "expires_at": expires_at.isoformat(),
                 "provider": provider.value,
                 "host_url": host_url,
                 "github_repo_id": meta["id"],
@@ -128,8 +132,8 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 "default_branch": default_branch,
                 "selected_branches": [default_branch],
                 "assigned_account_id": None,
-                "pending_chat_ids": [dest_chat_id],
-                "destination_chat_ids": [dest_chat_id],
+                "pending_chat_ids": [explicit_chat_id] if explicit_chat_id is not None else [],
+                "destination_chat_ids": [explicit_chat_id] if explicit_chat_id is not None else [],
                 "interval_seconds": app_settings.default_monitoring_interval_seconds,
                 "initial_sync_mode": InitialSyncMode.LATEST.value,
                 "initial_sync_value": None,
@@ -138,69 +142,24 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             },
         )
 
-        ok, reason = await check_bot_chat_permissions(client, dest_chat_id)
-        if not ok:
-            state.step = "retry_permission"
-            await ctx.store.save_wizard_state(state)
-            bot_uname = getattr(getattr(client, "me", None), "username", None)
-            await safe_edit_or_reply(
-                message,
-                format_permission_fallback_html(dest_chat_id, reason, bot_username=bot_uname),
-                reply_markup=_retry_cancel_kb(),
-            )
+        if explicit_chat_id is not None:
+            await _proceed_quick_addrepo_chats(message, client, ctx, state, [explicit_chat_id], uid, quick_timers)
             return
 
         await ctx.store.save_wizard_state(state)
-        acc_label = (
-            f"{html.escape(default_acc.display_name)} (<code>{default_acc.account_id}</code>)"
-            if default_acc
-            else "Auto (managed by bot)"
-        )
-        sent_msg = await safe_edit_or_reply(
+        kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id)
+        await safe_edit_or_reply(
             message,
-            f"{e(':clipboard:')} <b>Confirm Quick Repository Setup</b>\n\n"
+            f"{e(':speech_balloon:')} <b>Select Destination Chat for {html.escape(meta['full_name'])}</b>\n\n"
             f"• <b>Provider:</b> {html.escape(provider.value.title())}\n"
-            f"• <b>Repository:</b> {html.escape(meta['full_name'])}\n"
-            f"• <b>Branch:</b> <code>{html.escape(default_branch)}</code>\n"
-            f"• <b>Upload Account:</b> {acc_label}\n"
-            f"• <b>Destination Chat:</b> <code>{dest_chat_id}</code>\n"
-            f"• <b>Interval:</b> {app_settings.default_monitoring_interval_seconds}s\n"
-            f"• <b>Initial Sync:</b> Latest commit\n\n"
-            f"⏱️ Expires in <b>2 minutes</b>.\n"
-            f"Type <b><code>YES</code></b> to confirm &amp; start sync, or <b><code>NO</code></b> / <code>/no</code> to cancel.",
-            reply_markup=_wizard_cancel_kb(),
+            f"• <b>Branch:</b> <code>{html.escape(default_branch)}</code>\n\n"
+            "Tap a previously used chat above, pick a <b>Group / Channel / User</b> from the keyboard below, or type a numeric chat ID:",
+            reply_markup=kb,
         )
-        _cancel_quick_timer(uid)
-
-        async def _expire_quick_confirm() -> None:
-            try:
-                await asyncio.sleep(ttl_seconds)
-                cur = await ctx.store.get_wizard_state(uid)
-                if not cur or cur.wizard_type != "quick_addrepo":
-                    return
-                if cur.data.get("confirm_id") != confirm_id:
-                    return
-                await ctx.store.clear_wizard_state(uid)
-                if sent_msg is not None:
-                    try:
-                        await sent_msg.edit_text(
-                            "⏱️ <b>Quick repository confirmation expired.</b>\n"
-                            "Run /addrepo again to set up this repository.",
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=InlineKeyboardMarkup(
-                                [[InlineKeyboardButton(f"{e(':wastebasket:')} Delete", callback_data="msg:delete")]]
-                            ),
-                        )
-                    except Exception:
-                        pass
-            except asyncio.CancelledError:
-                return
-            finally:
-                if quick_timers.get(uid) is asyncio.current_task():
-                    quick_timers.pop(uid, None)
-
-        quick_timers[uid] = asyncio.create_task(
-            _expire_quick_confirm(), name=f"quick-addrepo-expire-{uid}"
+        await client.send_message(
+            chat_id=message.chat.id,
+            text="👇 Select a Group, Channel, or User from the list below:",
+            reply_markup=_chat_picker_reply_kb(),
         )
 
     @bot.on_message(filters.command("repos"))
@@ -412,7 +371,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         await _send_repos_list(query, ctx, page=page)
 
     @bot.on_callback_query(filters.regex(r"^repo:(.+)$"))
-    async def cb_repo_action(_client: Client, query: CallbackQuery) -> None:
+    async def cb_repo_action(client: Client, query: CallbackQuery) -> None:
         if not await ctx.is_authorized(query.from_user.id):
             await query.answer("Unauthorized", show_alert=True)
             return
@@ -505,6 +464,44 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await ctx.store.save_repository(repo)
             await query.answer(f"Interval: {repo.monitoring_interval_seconds}s")
             await _send_repo_edit_menu(query, ctx, repo_id)
+        elif action == "change_chat" and repo:
+            await query.answer()
+            state = WizardState(
+                user_id=query.from_user.id,
+                chat_id=query.message.chat.id,
+                wizard_type="edit_repo_chat",
+                step="awaiting_new_chat",
+                data={"repo_id": repo_id},
+            )
+            await ctx.store.save_wizard_state(state)
+            kb = await _build_quick_chat_picker_kb(
+                client,
+                ctx,
+                query.message.chat.id,
+                cb_prefix=f"repo:pick_chat:{repo_id}:",
+                cancel_cb=f"repo:edit:{repo_id}",
+            )
+            cur_chats = ", ".join(str(c) for c in repo.destination_chat_ids) or "None"
+            await safe_edit_or_reply(
+                query,
+                f"{e(':speech_balloon:')} <b>Change Target Chat — {html.escape(repo.full_name)}</b>\n\n"
+                f"• <b>Current:</b> <code>{html.escape(cur_chats)}</code>\n\n"
+                "Tap a previously used chat above, pick a <b>Group / Channel / User</b> from the keyboard below, or type numeric chat ID(s) separated by commas:",
+                reply_markup=kb,
+            )
+            await client.send_message(
+                chat_id=query.message.chat.id,
+                text="👇 Select a Group, Channel, or User from the list below:",
+                reply_markup=_chat_picker_reply_kb(),
+            )
+        elif action == "pick_chat" and repo:
+            try:
+                cid = int(parts[3])
+            except (IndexError, ValueError):
+                await query.answer("Invalid chat ID.", show_alert=True)
+                return
+            await query.answer()
+            await _apply_repo_chat_change(query, client, ctx, repo, [cid], query.from_user.id)
         elif action == "remove" and repo:
             await query.answer()
             await safe_edit_or_reply(
@@ -587,9 +584,19 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         state = await ctx.store.get_wizard_state(user_id)
         if not state or (
             state.wizard_type != "addrepo"
-            and not (state.wizard_type == "quick_addrepo" and action == "retry_chats")
+            and not (state.wizard_type == "quick_addrepo" and action in {"retry_chats", "quick_chat"})
         ):
             await query.answer("Wizard session expired. Start again with /addrepo.", show_alert=True)
+            return
+
+        if action == "quick_chat":
+            try:
+                cid = int(parts[3])
+            except (IndexError, ValueError):
+                await query.answer("Invalid chat ID.", show_alert=True)
+                return
+            await query.answer()
+            await _proceed_quick_addrepo_chats(query, client, ctx, state, [cid], user_id, quick_timers)
             return
 
         if action == "retry_chats":
@@ -614,65 +621,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await query.answer("Permissions verified!")
             state.data["destination_chat_ids"] = validated
             if state.wizard_type == "quick_addrepo":
-                confirm_id = secrets.token_hex(4)
-                ttl_seconds = 120
-                expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
-                state.step = "awaiting_yes_confirm"
-                state.data["confirm_id"] = confirm_id
-                state.data["expires_at"] = expires_at.isoformat()
-                await ctx.store.save_wizard_state(state)
-                default_acc = await ctx.store.get_default_account()
-                acc_label = (
-                    f"{html.escape(default_acc.display_name)} (<code>{default_acc.account_id}</code>)"
-                    if default_acc
-                    else "Auto (managed by bot)"
-                )
-                sent_msg = await safe_edit_or_reply(
-                    query,
-                    f"{e(':clipboard:')} <b>Confirm Quick Repository Setup</b>\n\n"
-                    f"• <b>Provider:</b> {html.escape(str(state.data.get('provider', 'github')).title())}\n"
-                    f"• <b>Repository:</b> {html.escape(state.data['full_name'])}\n"
-                    f"• <b>Branch:</b> <code>{html.escape(state.data['default_branch'])}</code>\n"
-                    f"• <b>Upload Account:</b> {acc_label}\n"
-                    f"• <b>Destination Chat:</b> <code>{', '.join(str(c) for c in validated)}</code>\n"
-                    f"• <b>Interval:</b> {state.data.get('interval_seconds', 60)}s\n"
-                    f"• <b>Initial Sync:</b> Latest commit\n\n"
-                    f"⏱️ Expires in <b>2 minutes</b>.\n"
-                    f"Type <b><code>YES</code></b> to confirm &amp; start sync, or <b><code>NO</code></b> / <code>/no</code> to cancel.",
-                    reply_markup=_wizard_cancel_kb(),
-                )
-                _cancel_quick_timer(user_id)
-
-                async def _expire_retry_quick() -> None:
-                    try:
-                        await asyncio.sleep(ttl_seconds)
-                        cur = await ctx.store.get_wizard_state(user_id)
-                        if not cur or cur.wizard_type != "quick_addrepo":
-                            return
-                        if cur.data.get("confirm_id") != confirm_id:
-                            return
-                        await ctx.store.clear_wizard_state(user_id)
-                        if sent_msg is not None:
-                            try:
-                                await sent_msg.edit_text(
-                                    "⏱️ <b>Quick repository confirmation expired.</b>\n"
-                                    "Run /addrepo again to set up this repository.",
-                                    parse_mode=ParseMode.HTML,
-                                    reply_markup=InlineKeyboardMarkup(
-                                        [[InlineKeyboardButton(f"{e(':wastebasket:')} Delete", callback_data="msg:delete")]]
-                                    ),
-                                )
-                            except Exception:
-                                pass
-                    except asyncio.CancelledError:
-                        return
-                    finally:
-                        if quick_timers.get(user_id) is asyncio.current_task():
-                            quick_timers.pop(user_id, None)
-
-                quick_timers[user_id] = asyncio.create_task(
-                    _expire_retry_quick(), name=f"quick-addrepo-expire-{user_id}"
-                )
+                await _proceed_quick_addrepo_chats(query, client, ctx, state, validated, user_id, quick_timers)
                 return
 
             state.step = "select_interval"
@@ -717,9 +666,14 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await safe_edit_or_reply(
                 query,
                 f"{e(':speech_balloon:')} <b>Destination Chats</b>\n\n"
-                "Send one or more Telegram chat/channel IDs separated by commas\n"
+                "Pick a <b>Group / Channel / User</b> from the keyboard below, or send one or more numeric chat IDs separated by commas\n"
                 "(e.g., <code>-1001234567890</code> or <code>-100111,-100222</code>):",
                 reply_markup=_wizard_cancel_kb("wizard:addrepo:back_to_branches"),
+            )
+            await client.send_message(
+                chat_id=query.message.chat.id,
+                text="👇 Select a Group, Channel, or User from the list below:",
+                reply_markup=_chat_picker_reply_kb(),
             )
 
         elif action == "back_to_branches":
@@ -735,9 +689,14 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await safe_edit_or_reply(
                 query,
                 f"{e(':speech_balloon:')} <b>Destination Chats</b>\n\n"
-                "Send one or more Telegram chat/channel IDs separated by commas\n"
+                "Pick a <b>Group / Channel / User</b> from the keyboard below, or send one or more numeric chat IDs separated by commas\n"
                 "(e.g., <code>-1001234567890</code> or <code>-100111,-100222</code>):",
                 reply_markup=_wizard_cancel_kb("wizard:addrepo:back_to_branches"),
+            )
+            await client.send_message(
+                chat_id=query.message.chat.id,
+                text="👇 Select a Group, Channel, or User from the list below:",
+                reply_markup=_chat_picker_reply_kb(),
             )
 
         elif action.startswith("interval:"):
@@ -790,11 +749,22 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
     # ------------------------------------------------------------------
     # Shared Text Input Router for Active Wizards
     # ------------------------------------------------------------------
-    @bot.on_message(filters.text & ~filters.command([]), group=1)
+    @bot.on_message((filters.text | filters.chat_shared | filters.users_shared) & ~filters.command([]), group=1)
     async def handle_wizard_text(client: Client, message: Message) -> None:
         if not message.from_user or not await ctx.is_authorized(message.from_user.id):
             return
         if message.text and message.text.startswith("/"):
+            return
+
+        shared_ids: list[int] = []
+        if getattr(message, "chat_shared", None) and getattr(message.chat_shared, "chat", None):
+            shared_ids.append(int(message.chat_shared.chat.id))
+        elif getattr(message, "users_shared", None) and getattr(message.users_shared, "users", None):
+            shared_ids.extend(
+                int(u.id) for u in message.users_shared.users if getattr(u, "id", None) is not None
+            )
+
+        if not message.text and not shared_ids:
             return
 
         state = await ctx.store.get_wizard_state(message.from_user.id)
@@ -862,6 +832,116 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 parse_mode=ParseMode.HTML,
                 reply_markup=back_to_menu_keyboard("menu:ghtokens"),
             )
+            return
+
+        if state.wizard_type == "quick_addrepo" and state.step == "awaiting_quick_chat":
+            uid = message.from_user.id
+            if shared_ids:
+                try:
+                    await client.send_message(
+                        chat_id=message.chat.id,
+                        text=f"✅ Selected destination: <code>{', '.join(str(c) for c in shared_ids)}</code>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                except Exception:
+                    pass
+                await _proceed_quick_addrepo_chats(message, client, ctx, state, shared_ids, uid, quick_timers)
+                return
+
+            raw_text = (message.text or "").strip()
+            if raw_text.upper() == "NO" or raw_text.lower() == "cancel":
+                _cancel_quick_timer(uid)
+                await ctx.store.clear_wizard_state(uid)
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Repository setup &amp; sync cancelled.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                return
+            chat_ids = _parse_chat_ids(raw_text)
+            if not chat_ids:
+                kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id)
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Invalid chat ID. Tap a past chat button, pick from the keyboard below, or type a numeric chat ID (e.g. <code>-1001234567890</code>).",
+                    reply_markup=kb,
+                )
+                return
+            try:
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text=f"✅ Selected destination: <code>{', '.join(str(c) for c in chat_ids)}</code>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+            except Exception:
+                pass
+            await _proceed_quick_addrepo_chats(message, client, ctx, state, chat_ids, uid, quick_timers)
+            return
+
+        if state.wizard_type == "edit_repo_chat" and state.step == "awaiting_new_chat":
+            uid = message.from_user.id
+            repo_id = state.data.get("repo_id", "")
+            repo = await ctx.store.get_repository(repo_id)
+            if not repo:
+                await ctx.store.clear_wizard_state(uid)
+                await safe_edit_or_reply(
+                    message,
+                    "Repository not found.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                return
+
+            if shared_ids:
+                try:
+                    await client.send_message(
+                        chat_id=message.chat.id,
+                        text=f"✅ Selected destination: <code>{', '.join(str(c) for c in shared_ids)}</code>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                except Exception:
+                    pass
+                await _apply_repo_chat_change(message, client, ctx, repo, shared_ids, uid)
+                return
+
+            raw_text = (message.text or "").strip()
+            if raw_text.lower() == "cancel" or raw_text.upper() == "NO":
+                await ctx.store.clear_wizard_state(uid)
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Target chat update cancelled.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                await _send_repo_edit_menu(message, ctx, repo_id)
+                return
+
+            chat_ids = _parse_chat_ids(raw_text)
+            if not chat_ids:
+                kb = await _build_quick_chat_picker_kb(
+                    client,
+                    ctx,
+                    message.chat.id,
+                    cb_prefix=f"repo:pick_chat:{repo_id}:",
+                    cancel_cb=f"repo:edit:{repo_id}",
+                )
+                await safe_edit_or_reply(
+                    message,
+                    "❌ Invalid chat ID(s). Tap a past chat button, pick from the keyboard below, or type numeric chat ID(s):",
+                    reply_markup=kb,
+                )
+                return
+            try:
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text=f"✅ Selected destination: <code>{', '.join(str(c) for c in chat_ids)}</code>",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+            except Exception:
+                pass
+            await _apply_repo_chat_change(message, client, ctx, repo, chat_ids, uid)
             return
 
         if state.wizard_type == "quick_addrepo" and state.step == "awaiting_yes_confirm":
@@ -963,15 +1043,36 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await _render_branch_step(message, state)
 
         elif state.step == "enter_chats":
-            try:
-                chat_ids = [int(c.strip()) for c in message.text.split(",") if c.strip()]
-            except ValueError:
-                await safe_edit_or_reply(
-                    message,
-                    "❌ Invalid chat ID(s). Enter numeric Telegram chat IDs separated by commas:",
-                    reply_markup=_wizard_cancel_kb(),
-                )
-                return
+            if shared_ids:
+                chat_ids = shared_ids
+                try:
+                    await client.send_message(
+                        chat_id=message.chat.id,
+                        text=f"✅ Selected destination: <code>{', '.join(str(c) for c in chat_ids)}</code>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                except Exception:
+                    pass
+            else:
+                raw_text = (message.text or "").strip()
+                if raw_text.lower() == "cancel":
+                    await ctx.store.clear_wizard_state(message.from_user.id)
+                    await safe_edit_or_reply(
+                        message,
+                        "❌ Repository registration cancelled.",
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                    return
+                try:
+                    chat_ids = [int(c.strip()) for c in raw_text.split(",") if c.strip()]
+                except ValueError:
+                    await safe_edit_or_reply(
+                        message,
+                        "❌ Invalid chat ID(s). Pick from the keyboard or enter numeric Telegram chat IDs separated by commas:",
+                        reply_markup=_wizard_cancel_kb(),
+                    )
+                    return
             if not chat_ids:
                 await safe_edit_or_reply(message, "❌ Enter at least one chat ID.", reply_markup=_wizard_cancel_kb())
                 return
@@ -1374,7 +1475,11 @@ async def _send_repo_edit_menu(target: Message | CallbackQuery, ctx: BotContext,
                 InlineKeyboardButton(
                     f"Interval: {repo.monitoring_interval_seconds}s",
                     callback_data=f"repo:cycle_interval:{repo_id}",
-                )
+                ),
+                InlineKeyboardButton(
+                    f"{e(':speech_balloon:')} Target Chat",
+                    callback_data=f"repo:change_chat:{repo_id}",
+                ),
             ],
             [
                 InlineKeyboardButton(
@@ -1389,12 +1494,229 @@ async def _send_repo_edit_menu(target: Message | CallbackQuery, ctx: BotContext,
             [InlineKeyboardButton(f"{e(':arrow_left:')} Back", callback_data=f"repo:view:{repo_id}")],
         ]
     )
+    cur_chats = ", ".join(str(c) for c in repo.destination_chat_ids) or "None"
     await safe_edit_or_reply(
         target,
         f"{e(':gear:')} <b>Edit Settings — {html.escape(repo.full_name)}</b>\n\n"
-        f"For branches, chats, or account assignment you can also use:\n"
+        f"• <b>Target Chats:</b> <code>{html.escape(cur_chats)}</code>\n\n"
+        f"For branches or account assignment you can also use:\n"
         f"<code>/setbranch {repo_id} main,dev</code>\n"
         f"<code>/setchat {repo_id} -1001234567890</code>\n"
         f"<code>/setrepoaccount {repo_id} acc_id</code>",
         reply_markup=kb,
+    )
+
+
+def _chat_picker_reply_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton(
+                    "Group",
+                    request_chat=KeyboardButtonRequestChat(button_id=1, chat_is_channel=False),
+                ),
+                KeyboardButton(
+                    "Channel",
+                    request_chat=KeyboardButtonRequestChat(button_id=2, chat_is_channel=True),
+                ),
+            ],
+            [
+                KeyboardButton(
+                    "User",
+                    request_users=KeyboardButtonRequestUsers(button_id=3, user_is_bot=False, max_quantity=1),
+                ),
+                KeyboardButton("Cancel"),
+            ],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        placeholder="Select Group / Channel / User or type ID...",
+    )
+
+
+async def _build_quick_chat_picker_kb(
+    client: Client,
+    ctx: BotContext,
+    current_chat_id: int,
+    *,
+    cb_prefix: str = "wizard:addrepo:quick_chat:",
+    cancel_cb: str = "wizard:addrepo:cancel",
+) -> InlineKeyboardMarkup:
+    repos = await ctx.store.list_repositories()
+    seen: list[int] = []
+    for r in repos:
+        for cid in r.destination_chat_ids:
+            if cid not in seen:
+                seen.append(cid)
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for cid in seen[:8]:
+        label = str(cid)
+        try:
+            chat = await client.get_chat(cid)
+            title = getattr(chat, "title", None) or getattr(chat, "first_name", None)
+            if title:
+                label = f"{title[:24]} ({cid})"
+        except Exception:
+            pass
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{e(':loudspeaker:')} {label}",
+                    callback_data=f"{cb_prefix}{cid}",
+                )
+            ]
+        )
+
+    if current_chat_id not in seen:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{e(':speech_balloon:')} Use This Chat ({current_chat_id})",
+                    callback_data=f"{cb_prefix}{current_chat_id}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(f"{e(':cross_mark:')} Cancel", callback_data=cancel_cb)])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _apply_repo_chat_change(
+    target: Message | CallbackQuery,
+    client: Client,
+    ctx: BotContext,
+    repo: RepositoryConfig,
+    chat_ids: list[int],
+    uid: int,
+) -> None:
+    unique_chats = list(dict.fromkeys(chat_ids))
+    bot_uname = getattr(getattr(client, "me", None), "username", None)
+    for cid in unique_chats:
+        ok, reason = await check_bot_chat_permissions(client, cid)
+        if not ok:
+            retry_state = WizardState(
+                user_id=uid,
+                chat_id=target.chat.id if isinstance(target, Message) else target.message.chat.id,
+                wizard_type="setchat",
+                step="retry_permission",
+                data={"repo_id": repo.repo_id, "pending_chat_ids": unique_chats},
+            )
+            await ctx.store.save_wizard_state(retry_state)
+            await safe_edit_or_reply(
+                target,
+                format_permission_fallback_html(cid, reason, bot_username=bot_uname),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"{e(':arrows_counterclockwise:')} Retry",
+                                callback_data=f"repo:retry_setchat:{repo.repo_id}",
+                            ),
+                            InlineKeyboardButton(
+                                f"{e(':cross_mark:')} Cancel",
+                                callback_data=f"repo:edit:{repo.repo_id}",
+                            ),
+                        ]
+                    ]
+                ),
+            )
+            return
+
+    repo.destination_chat_ids = unique_chats
+    await ctx.store.save_repository(repo)
+    await ctx.store.clear_wizard_state(uid)
+    await safe_edit_or_reply(
+        target,
+        f"✅ Updated target chat(s) for <b>{html.escape(repo.full_name)}</b> to "
+        f"<code>{', '.join(str(c) for c in unique_chats)}</code>.",
+        reply_markup=back_to_menu_keyboard(f"repo:edit:{repo.repo_id}"),
+    )
+
+
+async def _proceed_quick_addrepo_chats(
+    target: Message | CallbackQuery,
+    client: Client,
+    ctx: BotContext,
+    state: WizardState,
+    chat_ids: list[int],
+    uid: int,
+    quick_timers: dict[int, asyncio.Task[None]],
+) -> None:
+    state.data["pending_chat_ids"] = list(chat_ids)
+    bot_uname = getattr(getattr(client, "me", None), "username", None)
+    for cid in chat_ids:
+        ok, reason = await check_bot_chat_permissions(client, cid)
+        if not ok:
+            state.step = "retry_permission"
+            await ctx.store.save_wizard_state(state)
+            await safe_edit_or_reply(
+                target,
+                format_permission_fallback_html(cid, reason, bot_username=bot_uname),
+                reply_markup=_retry_cancel_kb(),
+            )
+            return
+
+    confirm_id = secrets.token_hex(4)
+    ttl_seconds = 120
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    state.step = "awaiting_yes_confirm"
+    state.data["destination_chat_ids"] = list(chat_ids)
+    state.data["confirm_id"] = confirm_id
+    state.data["expires_at"] = expires_at.isoformat()
+    await ctx.store.save_wizard_state(state)
+
+    default_acc = await ctx.store.get_default_account()
+    acc_label = (
+        f"{html.escape(default_acc.display_name)} (<code>{default_acc.account_id}</code>)"
+        if default_acc
+        else "Auto (managed by bot)"
+    )
+    sent_msg = await safe_edit_or_reply(
+        target,
+        f"{e(':clipboard:')} <b>Confirm Quick Repository Setup</b>\n\n"
+        f"• <b>Provider:</b> {html.escape(str(state.data.get('provider', 'github')).title())}\n"
+        f"• <b>Repository:</b> {html.escape(state.data['full_name'])}\n"
+        f"• <b>Branch:</b> <code>{html.escape(state.data['default_branch'])}</code>\n"
+        f"• <b>Upload Account:</b> {acc_label}\n"
+        f"• <b>Destination Chat:</b> <code>{', '.join(str(c) for c in chat_ids)}</code>\n"
+        f"• <b>Interval:</b> {state.data.get('interval_seconds', 60)}s\n"
+        f"• <b>Initial Sync:</b> Latest commit\n\n"
+        f"⏱️ Expires in <b>2 minutes</b>.\n"
+        f"Type <b><code>YES</code></b> to confirm &amp; start sync, or <b><code>NO</code></b> / <code>/no</code> to cancel.",
+        reply_markup=_wizard_cancel_kb(),
+    )
+
+    prev = quick_timers.pop(uid, None)
+    if prev and not prev.done():
+        prev.cancel()
+
+    async def _expire_quick_confirm() -> None:
+        try:
+            await asyncio.sleep(ttl_seconds)
+            cur = await ctx.store.get_wizard_state(uid)
+            if not cur or cur.wizard_type != "quick_addrepo":
+                return
+            if cur.data.get("confirm_id") != confirm_id:
+                return
+            await ctx.store.clear_wizard_state(uid)
+            if sent_msg is not None:
+                try:
+                    await sent_msg.edit_text(
+                        "⏱️ <b>Quick repository confirmation expired.</b>\n"
+                        "Run /addrepo again to set up this repository.",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=InlineKeyboardMarkup(
+                            [[InlineKeyboardButton(f"{e(':wastebasket:')} Delete", callback_data="msg:delete")]]
+                        ),
+                    )
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            return
+        finally:
+            if quick_timers.get(uid) is asyncio.current_task():
+                quick_timers.pop(uid, None)
+
+    quick_timers[uid] = asyncio.create_task(
+        _expire_quick_confirm(), name=f"quick-addrepo-expire-{uid}"
     )
