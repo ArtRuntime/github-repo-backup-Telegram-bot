@@ -60,17 +60,25 @@ _SHARED_CSS = """
     }
     .bg-layer {
       position: fixed;
-      inset: -32px;
+      top: -32px;
+      right: -32px;
+      bottom: -32px;
+      left: -32px;
       z-index: 0;
       background: url('/static/banner.jpg') center center / cover no-repeat;
+      -webkit-filter: blur(8px) brightness(0.58) saturate(1.22);
       filter: blur(8px) brightness(0.58) saturate(1.22);
+      -webkit-transform: scale(1.06);
       transform: scale(1.06);
       transition: transform 0.25s ease-out;
       pointer-events: none;
     }
     .bg-vignette {
       position: fixed;
-      inset: 0;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       z-index: 0;
       background:
         radial-gradient(circle at 20% 20%, rgba(129, 140, 248, 0.22) 0%, transparent 45%),
@@ -80,7 +88,10 @@ _SHARED_CSS = """
     }
     #fx-canvas {
       position: fixed;
-      inset: 0;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       width: 100%;
       height: 100%;
       z-index: 1;
@@ -112,7 +123,10 @@ _SHARED_CSS = """
     .glass-panel::before {
       content: "";
       position: absolute;
-      inset: 0;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       background: radial-gradient(
         420px circle at var(--mx, 50%) var(--my, 30%),
         rgba(56, 189, 248, 0.13),
@@ -186,279 +200,312 @@ _BG_CANVAS_HTML = """  <div class="bg-layer" id="bg-layer" aria-hidden="true"></
 
 _FX_CANVAS_SCRIPT = """  <script>
     (function () {
-      const canvas = document.getElementById("fx-canvas");
-      const ctx = canvas.getContext("2d");
-      const bg = document.getElementById("bg-layer");
-      const card = document.getElementById("main-card");
-      const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      try {
+        var canvas = document.getElementById("fx-canvas");
+        if (!canvas || !canvas.getContext) return;
+        var ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        var bg = document.getElementById("bg-layer");
+        var card = document.getElementById("main-card");
+        var reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-      let w = 0, h = 0, dpr = 1;
-      function resize() {
-        dpr = Math.min(window.devicePixelRatio || 1, 2);
-        w = window.innerWidth;
-        h = window.innerHeight;
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-        canvas.style.width = w + "px";
-        canvas.style.height = h + "px";
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
-      resize();
-      window.addEventListener("resize", resize);
+        function removeNode(el) {
+          if (el && el.parentNode) el.parentNode.removeChild(el);
+        }
+        function closestEl(el, matchFn) {
+          while (el && el.nodeType === 1) {
+            if (matchFn(el)) return el;
+            el = el.parentNode;
+          }
+          return null;
+        }
 
-      const FLAKE_COUNT = reducedMotion ? 18 : 68;
-      const flakes = [];
-      const bursts = [];
-      const trail = [];
-      let windOffset = 0;
-      let windBoost = 0;
+        var w = 0, h = 0, dpr = 1;
+        function resize() {
+          dpr = Math.min(window.devicePixelRatio || 1, 2);
+          w = window.innerWidth || document.documentElement.clientWidth || 360;
+          h = window.innerHeight || document.documentElement.clientHeight || 640;
+          canvas.width = Math.floor(w * dpr);
+          canvas.height = Math.floor(h * dpr);
+          canvas.style.width = w + "px";
+          canvas.style.height = h + "px";
+          if (ctx.setTransform) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        resize();
+        window.addEventListener("resize", resize);
 
-      function makeFlake(randomY) {
-        const depth = Math.random();
-        return {
-          x: Math.random() * w,
-          y: randomY ? Math.random() * h : -12,
-          r: 1.1 + depth * 2.6,
-          vy: 0.45 + depth * 1.15,
-          vx: (Math.random() - 0.5) * 0.4,
-          phase: Math.random() * Math.PI * 2,
-          alpha: 0.25 + depth * 0.55,
-          crystal: depth > 0.72
+        var FLAKE_COUNT = reducedMotion ? 16 : 56;
+        var flakes = [];
+        var bursts = [];
+        var trail = [];
+        var windOffset = 0;
+        var windBoost = 0;
+
+        function makeFlake(randomY) {
+          var depth = Math.random();
+          return {
+            x: Math.random() * w,
+            y: randomY ? Math.random() * h : -12,
+            r: 1.1 + depth * 2.6,
+            vy: 0.45 + depth * 1.15,
+            vx: (Math.random() - 0.5) * 0.4,
+            phase: Math.random() * Math.PI * 2,
+            alpha: 0.25 + depth * 0.55,
+            crystal: depth > 0.72
+          };
+        }
+        for (var i = 0; i < FLAKE_COUNT; i++) flakes.push(makeFlake(true));
+
+        var palette = ["#38bdf8", "#818cf8", "#e0f2fe", "#c4b5fd", "#ffffff"];
+        function spawnClickBurst(x, y) {
+          var ring = document.createElement("span");
+          ring.className = "click-ring";
+          ring.style.left = x + "px";
+          ring.style.top = y + "px";
+          document.body.appendChild(ring);
+          ring.addEventListener("animationend", function () { removeNode(ring); });
+          setTimeout(function () { removeNode(ring); }, 800);
+
+          var count = reducedMotion ? 6 : 14;
+          for (var j = 0; j < count; j++) {
+            var angle = (Math.PI * 2 * j) / count + (Math.random() - 0.5) * 0.35;
+            var speed = 1.8 + Math.random() * 4.2;
+            bursts.push({
+              x: x,
+              y: y,
+              vx: Math.cos(angle) * speed,
+              vy: Math.sin(angle) * speed - 0.8,
+              size: 1.8 + Math.random() * 2.8,
+              life: 1.0,
+              decay: 0.02 + Math.random() * 0.02,
+              color: palette[Math.floor(Math.random() * palette.length)]
+            });
+          }
+        }
+
+        function spawnElementLaunch(btn, x, y, options) {
+          var opts = options || {};
+          var rect = btn.getBoundingClientRect();
+          var cx = x || (rect.left + rect.width / 2);
+          var cy = y || (rect.top + rect.height / 2);
+
+          var ripple = document.createElement("span");
+          ripple.className = "cta-ripple";
+          ripple.style.left = (cx - rect.left) + "px";
+          ripple.style.top = (cy - rect.top) + "px";
+          btn.appendChild(ripple);
+          ripple.addEventListener("animationend", function () { removeNode(ripple); });
+          setTimeout(function () { removeNode(ripple); }, 850);
+
+          var waveDelays = opts.shockwaves === false ? [] : [0, 120];
+          for (var wi = 0; wi < waveDelays.length; wi++) {
+            (function (delay) {
+              setTimeout(function () {
+                var wave = document.createElement("span");
+                wave.className = "cta-shockwave";
+                wave.style.left = cx + "px";
+                wave.style.top = cy + "px";
+                document.body.appendChild(wave);
+                wave.addEventListener("animationend", function () { removeNode(wave); });
+                setTimeout(function () { removeNode(wave); }, 950);
+              }, delay);
+            })(waveDelays[wi]);
+          }
+
+          btn.classList.remove("launching");
+          void btn.offsetWidth;
+          btn.classList.add("launching");
+
+          windBoost = reducedMotion ? 0.6 : (opts.windBoost || 2.2);
+          var count = reducedMotion ? 10 : (opts.particles || 22);
+          for (var k = 0; k < count; k++) {
+            var px = rect.left + Math.random() * rect.width;
+            var py = rect.top + Math.random() * rect.height;
+            var angle = Math.atan2(py - cy, px - cx) + (Math.random() - 0.5) * 0.7;
+            var speed = 2.2 + Math.random() * 5.0;
+            bursts.push({
+              x: cx + (Math.random() - 0.5) * 24,
+              y: cy + (Math.random() - 0.5) * 12,
+              vx: Math.cos(angle) * speed,
+              vy: Math.sin(angle) * speed - 1.1,
+              size: 2.0 + Math.random() * 3.2,
+              life: 1.0,
+              decay: 0.015 + Math.random() * 0.015,
+              color: palette[Math.floor(Math.random() * palette.length)]
+            });
+          }
+        }
+
+        var enterBtn = document.getElementById("enter-bot-btn");
+        var botCard = enterBtn ? closestEl(enterBtn, function (el) {
+          return el.classList && el.classList.contains("bot-card");
+        }) : null;
+        var ctaResetTimer = null;
+        if (enterBtn) {
+          enterBtn.addEventListener("click", function (e) {
+            var rect = enterBtn.getBoundingClientRect();
+            var cx = e.clientX || (rect.left + rect.width / 2);
+            var cy = e.clientY || (rect.top + rect.height / 2);
+            spawnElementLaunch(enterBtn, cx, cy, { windBoost: 3.2, particles: 30 });
+
+            if (botCard) {
+              botCard.classList.remove("launching");
+              void botCard.offsetWidth;
+              botCard.classList.add("launching");
+            }
+            var labelEl = enterBtn.querySelector(".cta-label");
+            if (labelEl) {
+              if (!labelEl.getAttribute("data-orig-text")) {
+                labelEl.setAttribute("data-orig-text", labelEl.textContent);
+              }
+              labelEl.textContent = "Opening Telegram Chat...";
+              clearTimeout(ctaResetTimer);
+              ctaResetTimer = setTimeout(function () {
+                labelEl.textContent = labelEl.getAttribute("data-orig-text") || "Enter Bot Chat";
+                enterBtn.classList.remove("launching");
+                if (botCard) botCard.classList.remove("launching");
+              }, 1500);
+            }
+          });
+        }
+
+        var primaryBtns = document.querySelectorAll("button.primary");
+        for (var bi = 0; bi < primaryBtns.length; bi++) {
+          (function (btn) {
+            btn.addEventListener("click", function (e) {
+              if (btn.disabled) return;
+              var rect = btn.getBoundingClientRect();
+              var cx = e.clientX || (rect.left + rect.width / 2);
+              var cy = e.clientY || (rect.top + rect.height / 2);
+              spawnElementLaunch(btn, cx, cy, { windBoost: 1.8, particles: 20 });
+            });
+          })(primaryBtns[bi]);
+        }
+
+        window.__fxCelebrate = function () {
+          if (!card) return;
+          var rect = card.getBoundingClientRect();
+          spawnElementLaunch(
+            card,
+            rect.left + rect.width / 2,
+            rect.top + rect.height / 2,
+            { windBoost: 3.2, particles: 32 }
+          );
         };
-      }
-      for (let i = 0; i < FLAKE_COUNT; i++) flakes.push(makeFlake(true));
 
-      const palette = ["#38bdf8", "#818cf8", "#e0f2fe", "#c4b5fd", "#ffffff"];
-      function spawnClickBurst(x, y) {
-        const ring = document.createElement("span");
-        ring.className = "click-ring";
-        ring.style.left = x + "px";
-        ring.style.top = y + "px";
-        document.body.appendChild(ring);
-        ring.addEventListener("animationend", () => ring.remove());
-
-        const count = reducedMotion ? 6 : 16;
-        for (let i = 0; i < count; i++) {
-          const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.35;
-          const speed = 1.8 + Math.random() * 4.2;
-          bursts.push({
-            x: x,
-            y: y,
-            vx: Math.cos(angle) * speed,
-            vy: Math.sin(angle) * speed - 0.8,
-            size: 1.8 + Math.random() * 2.8,
-            life: 1.0,
-            decay: 0.02 + Math.random() * 0.02,
-            color: palette[Math.floor(Math.random() * palette.length)]
+        var downEvt = window.PointerEvent ? "pointerdown" : "mousedown";
+        window.addEventListener(downEvt, function (e) {
+          var hitBtn = closestEl(e.target, function (el) {
+            return el.id === "enter-bot-btn" || (el.tagName === "BUTTON" && el.classList && el.classList.contains("primary"));
           });
-        }
-      }
-
-      function spawnElementLaunch(btn, x, y, options) {
-        const opts = options || {};
-        const rect = btn.getBoundingClientRect();
-        const cx = x || (rect.left + rect.width / 2);
-        const cy = y || (rect.top + rect.height / 2);
-
-        const ripple = document.createElement("span");
-        ripple.className = "cta-ripple";
-        ripple.style.left = (cx - rect.left) + "px";
-        ripple.style.top = (cy - rect.top) + "px";
-        btn.appendChild(ripple);
-        ripple.addEventListener("animationend", () => ripple.remove());
-
-        const waveDelays = opts.shockwaves === false ? [] : [0, 120];
-        waveDelays.forEach(delay => {
-          setTimeout(() => {
-            const wave = document.createElement("span");
-            wave.className = "cta-shockwave";
-            wave.style.left = cx + "px";
-            wave.style.top = cy + "px";
-            document.body.appendChild(wave);
-            wave.addEventListener("animationend", () => wave.remove());
-          }, delay);
+          if (hitBtn) return;
+          spawnClickBurst(e.clientX || (w / 2), e.clientY || (h / 2));
         });
 
-        btn.classList.remove("launching");
-        void btn.offsetWidth;
-        btn.classList.add("launching");
-
-        windBoost = reducedMotion ? 0.6 : (opts.windBoost || 2.2);
-        const count = reducedMotion ? 10 : (opts.particles || 26);
-        for (let i = 0; i < count; i++) {
-          const px = rect.left + Math.random() * rect.width;
-          const py = rect.top + Math.random() * rect.height;
-          const angle = Math.atan2(py - cy, px - cx) + (Math.random() - 0.5) * 0.7;
-          const speed = 2.2 + Math.random() * 5.0;
-          bursts.push({
-            x: cx + (Math.random() - 0.5) * 24,
-            y: cy + (Math.random() - 0.5) * 12,
-            vx: Math.cos(angle) * speed,
-            vy: Math.sin(angle) * speed - 1.1,
-            size: 2.0 + Math.random() * 3.2,
-            life: 1.0,
-            decay: 0.015 + Math.random() * 0.015,
-            color: palette[Math.floor(Math.random() * palette.length)]
-          });
-        }
-      }
-
-      const enterBtn = document.getElementById("enter-bot-btn");
-      const botCard = enterBtn ? enterBtn.closest(".bot-card") : null;
-      let ctaResetTimer = null;
-      if (enterBtn) {
-        enterBtn.addEventListener("click", function (e) {
-          const rect = enterBtn.getBoundingClientRect();
-          const cx = e.clientX || (rect.left + rect.width / 2);
-          const cy = e.clientY || (rect.top + rect.height / 2);
-          spawnElementLaunch(enterBtn, cx, cy, { windBoost: 3.2, particles: 34 });
-
-          if (botCard) {
-            botCard.classList.remove("launching");
-            void botCard.offsetWidth;
-            botCard.classList.add("launching");
+        var lastTrail = 0;
+        var moveEvt = window.PointerEvent ? "pointermove" : "mousemove";
+        window.addEventListener(moveEvt, function (e) {
+          var nx = ((e.clientX || 0) / Math.max(w, 1)) - 0.5;
+          var ny = ((e.clientY || 0) / Math.max(h, 1)) - 0.5;
+          windOffset = nx * 0.9;
+          if (!reducedMotion && bg) {
+            bg.style.transform = "scale(1.06) translate3d(" + (-nx * 14).toFixed(1) + "px," + (-ny * 10).toFixed(1) + "px,0)";
           }
-          const labelEl = enterBtn.querySelector(".cta-label");
-          if (labelEl) {
-            if (!labelEl.dataset.origText) labelEl.dataset.origText = labelEl.textContent;
-            labelEl.textContent = "Opening Telegram Chat...";
-            clearTimeout(ctaResetTimer);
-            ctaResetTimer = setTimeout(() => {
-              labelEl.textContent = labelEl.dataset.origText;
-              enterBtn.classList.remove("launching");
-              if (botCard) botCard.classList.remove("launching");
-            }, 1500);
+          if (card) {
+            var rect = card.getBoundingClientRect();
+            card.style.setProperty("--mx", (e.clientX - rect.left) + "px");
+            card.style.setProperty("--my", (e.clientY - rect.top) + "px");
+          }
+          var now = Date.now();
+          if (!reducedMotion && now - lastTrail > 38) {
+            lastTrail = now;
+            trail.push({
+              x: e.clientX,
+              y: e.clientY,
+              r: 1.6 + Math.random() * 1.4,
+              life: 0.85,
+              color: Math.random() > 0.5 ? "#38bdf8" : "#818cf8"
+            });
           }
         });
-      }
 
-      document.querySelectorAll("button.primary").forEach(btn => {
-        btn.addEventListener("click", function (e) {
-          if (btn.disabled) return;
-          const rect = btn.getBoundingClientRect();
-          const cx = e.clientX || (rect.left + rect.width / 2);
-          const cy = e.clientY || (rect.top + rect.height / 2);
-          spawnElementLaunch(btn, cx, cy, { windBoost: 1.8, particles: 24 });
-        });
-      });
-
-      window.__fxCelebrate = function () {
-        if (!card) return;
-        const rect = card.getBoundingClientRect();
-        spawnElementLaunch(
-          card,
-          rect.left + rect.width / 2,
-          rect.top + rect.height / 2,
-          { windBoost: 3.4, particles: 40 }
-        );
-      };
-
-      window.addEventListener("pointerdown", function (e) {
-        if (e.target && e.target.closest && e.target.closest("#enter-bot-btn, button.primary")) return;
-        spawnClickBurst(e.clientX, e.clientY);
-      });
-
-      let lastTrail = 0;
-      window.addEventListener("pointermove", function (e) {
-        const nx = (e.clientX / Math.max(w, 1)) - 0.5;
-        const ny = (e.clientY / Math.max(h, 1)) - 0.5;
-        windOffset = nx * 0.9;
-        if (!reducedMotion && bg) {
-          bg.style.transform = `scale(1.06) translate3d(${(-nx * 14).toFixed(1)}px, ${(-ny * 10).toFixed(1)}px, 0)`;
-        }
-        if (card) {
-          const rect = card.getBoundingClientRect();
-          card.style.setProperty("--mx", (e.clientX - rect.left) + "px");
-          card.style.setProperty("--my", (e.clientY - rect.top) + "px");
-        }
-        const now = performance.now();
-        if (!reducedMotion && now - lastTrail > 38) {
-          lastTrail = now;
-          trail.push({
-            x: e.clientX,
-            y: e.clientY,
-            r: 1.6 + Math.random() * 1.4,
-            life: 0.85,
-            color: Math.random() > 0.5 ? "#38bdf8" : "#818cf8"
-          });
-        }
-      }, { passive: true });
-
-      function drawCrystal(x, y, r, alpha) {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.strokeStyle = `rgba(224, 242, 254, ${alpha.toFixed(2)})`;
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        for (let a = 0; a < 3; a++) {
-          const ang = (a * Math.PI) / 3;
-          const dx = Math.cos(ang) * r * 1.45;
-          const dy = Math.sin(ang) * r * 1.45;
-          ctx.moveTo(-dx, -dy);
-          ctx.lineTo(dx, dy);
-        }
-        ctx.stroke();
-        ctx.restore();
-      }
-
-      function tick() {
-        ctx.clearRect(0, 0, w, h);
-        windBoost *= 0.96;
-        if (windBoost < 0.01) windBoost = 0;
-
-        for (let i = 0; i < flakes.length; i++) {
-          const f = flakes[i];
-          f.phase += 0.018;
-          f.y += f.vy + windBoost * 0.45;
-          f.x += f.vx + Math.sin(f.phase) * 0.45 + windOffset + windBoost;
-          if (f.y > h + 14) {
-            flakes[i] = makeFlake(false);
-            continue;
+        function drawCrystal(x, y, r, alpha) {
+          ctx.save();
+          ctx.translate(x, y);
+          ctx.strokeStyle = "rgba(224,242,254," + alpha.toFixed(2) + ")";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (var a = 0; a < 3; a++) {
+            var ang = (a * Math.PI) / 3;
+            var dx = Math.cos(ang) * r * 1.45;
+            var dy = Math.sin(ang) * r * 1.45;
+            ctx.moveTo(-dx, -dy);
+            ctx.lineTo(dx, dy);
           }
-          if (f.x < -12) f.x = w + 10;
-          if (f.x > w + 12) f.x = -10;
+          ctx.stroke();
+          ctx.restore();
+        }
 
-          if (f.crystal) {
-            drawCrystal(f.x, f.y, f.r, f.alpha);
-          } else {
+        var raf = window.requestAnimationFrame || function (cb) { return setTimeout(cb, 33); };
+        function tick() {
+          ctx.clearRect(0, 0, w, h);
+          windBoost *= 0.96;
+          if (windBoost < 0.01) windBoost = 0;
+
+          for (var fi = 0; fi < flakes.length; fi++) {
+            var f = flakes[fi];
+            f.phase += 0.018;
+            f.y += f.vy + windBoost * 0.45;
+            f.x += f.vx + Math.sin(f.phase) * 0.45 + windOffset + windBoost;
+            if (f.y > h + 14) {
+              flakes[fi] = makeFlake(false);
+              continue;
+            }
+            if (f.x < -12) f.x = w + 10;
+            if (f.x > w + 12) f.x = -10;
+
+            if (f.crystal) {
+              drawCrystal(f.x, f.y, f.r, f.alpha);
+            } else {
+              ctx.beginPath();
+              ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+              ctx.fillStyle = "rgba(226,232,240," + f.alpha.toFixed(2) + ")";
+              ctx.fill();
+            }
+          }
+
+          for (var ti = trail.length - 1; ti >= 0; ti--) {
+            var t = trail[ti];
+            t.life -= 0.035;
+            t.y -= 0.25;
+            if (t.life <= 0) { trail.splice(ti, 1); continue; }
+            ctx.globalAlpha = t.life * 0.55;
+            ctx.fillStyle = t.color;
             ctx.beginPath();
-            ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-            ctx.fillStyle = `rgba(226, 232, 240, ${f.alpha.toFixed(2)})`;
+            ctx.arc(t.x, t.y, t.r * t.life, 0, Math.PI * 2);
             ctx.fill();
           }
-        }
 
-        for (let i = trail.length - 1; i >= 0; i--) {
-          const t = trail[i];
-          t.life -= 0.035;
-          t.y -= 0.25;
-          if (t.life <= 0) { trail.splice(i, 1); continue; }
-          ctx.globalAlpha = t.life * 0.55;
-          ctx.fillStyle = t.color;
-          ctx.beginPath();
-          ctx.arc(t.x, t.y, t.r * t.life, 0, Math.PI * 2);
-          ctx.fill();
-        }
+          for (var bi2 = bursts.length - 1; bi2 >= 0; bi2--) {
+            var b = bursts[bi2];
+            b.x += b.vx;
+            b.y += b.vy;
+            b.vy += 0.08;
+            b.vx *= 0.97;
+            b.life -= b.decay;
+            if (b.life <= 0) { bursts.splice(bi2, 1); continue; }
+            ctx.globalAlpha = b.life;
+            ctx.fillStyle = b.color;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, b.size * b.life, 0, Math.PI * 2);
+            ctx.fill();
+          }
 
-        for (let i = bursts.length - 1; i >= 0; i--) {
-          const b = bursts[i];
-          b.x += b.vx;
-          b.y += b.vy;
-          b.vy += 0.08;
-          b.vx *= 0.97;
-          b.life -= b.decay;
-          if (b.life <= 0) { bursts.splice(i, 1); continue; }
-          ctx.globalAlpha = b.life;
-          ctx.fillStyle = b.color;
-          ctx.beginPath();
-          ctx.arc(b.x, b.y, b.size * b.life, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.globalAlpha = 1;
+          raf(tick);
         }
-
-        ctx.globalAlpha = 1;
-        requestAnimationFrame(tick);
-      }
-      requestAnimationFrame(tick);
+        raf(tick);
+      } catch (_err) {}
     })();
   </script>"""
 
@@ -579,7 +626,8 @@ def render_home_page(
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
   <title>GitHub Repo Monitor &amp; Telegram Archiver</title>
 {_FONT_HEAD_LINKS}
   <style>
@@ -608,6 +656,7 @@ def render_home_page(
       border: 1px solid {status_border};
       color: var(--text);
       backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
     }}
     .dot {{
       width: 8px;
@@ -924,10 +973,12 @@ def render_auth_page(
     admin_name: Optional[str] = None,
     admin_id: Optional[int] = None,
     initial_step: str = "awaiting_phone",
+    initial_client_type: str = "kurigram",
     initial_code_info: Optional[dict[str, Any]] = None,
     initial_notice: Optional[str] = None,
 ) -> str:
     safe_token = html.escape(token, quote=True)
+    safe_client = "telethon" if initial_client_type == "telethon" else "kurigram"
     title = "Reauthenticate Telegram Account" if purpose == "reauth" else "Connect Telegram Account"
     start_phone_cls = "step-pane" if initial_step == "awaiting_phone" else "step-pane hidden"
     start_code_cls = "step-pane" if initial_step == "awaiting_code" else "step-pane hidden"
@@ -937,7 +988,8 @@ def render_auth_page(
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
   <title>{title}</title>
 {_FONT_HEAD_LINKS}
   <style>
@@ -1105,6 +1157,58 @@ def render_auth_page(
     }}
     .footer a {{ color: var(--accent); text-decoration: none; }}
     .footer a:hover {{ text-decoration: underline; }}
+    .client-pills {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.45rem;
+      margin-bottom: 0.85rem;
+    }}
+    .client-pill {{
+      padding: 0.55rem 0.65rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.7);
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: border-color 0.2s, color 0.2s, background 0.2s;
+    }}
+    .client-pill.active {{
+      border-color: var(--accent);
+      color: var(--text);
+      background: rgba(56, 189, 248, 0.14);
+    }}
+    .qr-wrap {{
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 0.85rem;
+    }}
+    .qr-frame {{
+      width: 210px;
+      height: 210px;
+      border-radius: 14px;
+      background: #ffffff;
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }}
+    .qr-frame img {{
+      width: 100%;
+      height: 100%;
+      display: block;
+    }}
+    .qr-placeholder {{
+      color: #475569;
+      font-size: 0.78rem;
+      text-align: center;
+      padding: 0.75rem;
+    }}
   </style>
 </head>
 <body>
@@ -1116,15 +1220,33 @@ def render_auth_page(
     <p class="sub">Credentials are verified live against Telegram and never logged or stored in plain text.</p>
 
     <div id="mode-tabs" class="{tabs_cls}">
-      <button id="tab-phone" class="tab active" onclick="switchMode('phone')">Phone Number</button>
-      <button id="tab-session" class="tab" onclick="switchMode('session')">Session String</button>
+      <button id="tab-phone" class="tab active" onclick="switchMode('phone')">Phone OTP</button>
+      <button id="tab-qr" class="tab" onclick="switchMode('qr')">QR Code</button>
+      <button id="tab-session" class="tab" onclick="switchMode('session')">Session</button>
     </div>
 
     <div id="step-phone" class="{start_phone_cls}">
+      <label>Auth Client</label>
+      <div class="client-pills">
+        <button id="pill-kurigram" type="button" class="client-pill {'active' if safe_client == 'kurigram' else ''}" onclick="selectClient('kurigram')">⚡ Kurigram</button>
+        <button id="pill-telethon" type="button" class="client-pill {'active' if safe_client == 'telethon' else ''}" onclick="selectClient('telethon')">📡 Telethon</button>
+      </div>
       <label for="phone">Telegram Phone Number (with country code)</label>
       <input id="phone" type="tel" inputmode="tel" maxlength="16" pattern="^\\+[1-9][0-9]{{6,14}}$" placeholder="+919876543210 or +15551234567" autocomplete="tel" />
-      <div class="hint">Include full country code (e.g. +91 for India, +1 for US). Or switch to Session String if Telegram blocks datacenter SMS/OTP.</div>
+      <div class="hint">Include full country code (e.g. +91 for India, +1 for US). Or use QR Code / Session String if Telegram blocks OTP.</div>
       <button id="btn-send-code" class="primary" onclick="sendCode()">Send Verification Code</button>
+    </div>
+
+    <div id="step-qr" class="step-pane hidden">
+      <div class="qr-wrap">
+        <div class="qr-frame" id="qr-frame">
+          <div class="qr-placeholder">Generating QR code...</div>
+        </div>
+        <div class="hint" id="qr-hint" style="margin:0;text-align:center;">
+          Open <b>Telegram</b> on your phone → <b>Settings</b> → <b>Devices</b> → <b>Link Desktop Device</b> and scan this QR code.
+        </div>
+      </div>
+      <button id="btn-qr-refresh" class="primary" type="button" onclick="startQrLogin()">Refresh QR Code</button>
     </div>
 
     <div id="step-session" class="step-pane hidden">
@@ -1168,112 +1290,190 @@ def render_auth_page(
 
 {_FX_CANVAS_SCRIPT}
   <script>
-    const TOKEN = "{safe_token}";
-    const EXPIRES_AT_MS = {expires_epoch_ms};
-    const INITIAL_STEP = {_safe_js_json(initial_step)};
-    const INITIAL_CODE_INFO = {_safe_js_json(initial_code_info)};
-    const INITIAL_NOTICE = {_safe_js_json(initial_notice)};
-    let sessionEnded = false;
-    let resendTimer = null;
-    let resendNextLabel = "SMS";
+    var TOKEN = "{safe_token}";
+    var EXPIRES_AT_MS = {expires_epoch_ms};
+    var INITIAL_STEP = {_safe_js_json(initial_step)};
+    var INITIAL_CODE_INFO = {_safe_js_json(initial_code_info)};
+    var INITIAL_NOTICE = {_safe_js_json(initial_notice)};
+    var selectedClient = {_safe_js_json(safe_client)};
+    var sessionEnded = false;
+    var resendTimer = null;
+    var qrPollTimer = null;
+    var resendNextLabel = "SMS";
+
+    function pad2(n) {{
+      return n < 10 ? "0" + n : String(n);
+    }}
+    function setClass(el, cls, on) {{
+      if (!el) return;
+      if (on) el.classList.add(cls);
+      else el.classList.remove(cls);
+    }}
+    function trimStr(s) {{
+      return String(s || "").replace(/^\\s+|\\s+$/g, "");
+    }}
 
     window.addEventListener("pageshow", function (event) {{
-      if (event.persisted) window.location.reload();
+      if (event && event.persisted) window.location.reload();
     }});
 
     function lockForm() {{
       sessionEnded = true;
-      document.querySelectorAll("input, textarea, button").forEach(el => {{
-        el.disabled = true;
-      }});
+      var els = document.querySelectorAll("input, textarea, button");
+      for (var i = 0; i < els.length; i++) {{
+        els[i].disabled = true;
+      }}
     }}
 
     function updateCountdown() {{
       if (sessionEnded || !EXPIRES_AT_MS) return;
-      const diffSec = Math.max(0, Math.floor((EXPIRES_AT_MS - Date.now()) / 1000));
-      const mins = String(Math.floor(diffSec / 60)).padStart(2, "0");
-      const secs = String(diffSec % 60).padStart(2, "0");
-      const el = document.getElementById("countdown");
+      var diffSec = Math.max(0, Math.floor((EXPIRES_AT_MS - Date.now()) / 1000));
+      var mins = pad2(Math.floor(diffSec / 60));
+      var secs = pad2(diffSec % 60);
+      var el = document.getElementById("countdown");
       if (el) el.textContent = "Expires in " + mins + ":" + secs;
       if (diffSec <= 0) {{
         lockForm();
         showMsg("Session expired after 5 minutes. Request a new link from the bot.", true);
-        fetch(`/auth/${{TOKEN}}/cancel`, {{ method: "POST" }}).catch(() => {{}});
+        httpJson("POST", "/auth/" + TOKEN + "/cancel", {{}}, function () {{}}, function () {{}});
       }}
     }}
     updateCountdown();
-    const countdownTimer = setInterval(updateCountdown, 1000);
+    var countdownTimer = setInterval(updateCountdown, 1000);
+
     function showMsg(text, isError) {{
-      const el = document.getElementById("status-msg");
+      var el = document.getElementById("status-msg");
+      if (!el) return;
       el.textContent = text;
       el.className = "msg " + (isError ? "error" : "success");
     }}
     function clearMsg() {{
-      const el = document.getElementById("status-msg");
+      var el = document.getElementById("status-msg");
+      if (!el) return;
       el.className = "msg";
       el.textContent = "";
     }}
     function showStep(id) {{
-      ["step-phone", "step-session", "step-code", "step-password", "step-done"].forEach(s => {{
-        document.getElementById(s).classList.toggle("hidden", s !== id);
-      }});
+      var steps = ["step-phone", "step-qr", "step-session", "step-code", "step-password", "step-done"];
+      for (var i = 0; i < steps.length; i++) {{
+        setClass(document.getElementById(steps[i]), "hidden", steps[i] !== id);
+      }}
+      if (id !== "step-qr") {{
+        stopQrPoll();
+      }}
+      var tabs = document.getElementById("mode-tabs");
       if (id === "step-code" || id === "step-password" || id === "step-done") {{
-        document.getElementById("mode-tabs").classList.add("hidden");
+        setClass(tabs, "hidden", true);
       }} else {{
-        document.getElementById("mode-tabs").classList.remove("hidden");
+        setClass(tabs, "hidden", false);
       }}
       if (id === "step-done") {{
         sessionEnded = true;
         clearInterval(countdownTimer);
         clearInterval(resendTimer);
-        document.getElementById("btn-cancel").classList.add("hidden");
+        stopQrPoll();
+        setClass(document.getElementById("btn-cancel"), "hidden", true);
         if (window.__fxCelebrate) window.__fxCelebrate();
+      }}
+    }}
+    function selectClient(client) {{
+      selectedClient = client === "telethon" ? "telethon" : "kurigram";
+      setClass(document.getElementById("pill-kurigram"), "active", selectedClient === "kurigram");
+      setClass(document.getElementById("pill-telethon"), "active", selectedClient === "telethon");
+    }}
+    function stopQrPoll() {{
+      if (qrPollTimer) {{
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
       }}
     }}
     function setupResendButton(data) {{
       clearInterval(resendTimer);
-      const btn = document.getElementById("btn-resend-code");
-      const hint = document.getElementById("code-delivery-hint");
+      var btn = document.getElementById("btn-resend-code");
+      var hint = document.getElementById("code-delivery-hint");
       if (hint && data && data.message) hint.textContent = data.message;
       if (!btn) return;
       if (!data || !data.next_type) {{
-        btn.classList.add("hidden");
+        setClass(btn, "hidden", true);
         return;
       }}
       resendNextLabel = String(data.next_type).replace(/_/g, " ").toUpperCase();
-      let left = Math.max(0, parseInt(data.timeout || 0, 10) || 0);
-      btn.classList.remove("hidden");
+      var left = Math.max(0, parseInt(data.timeout || 0, 10) || 0);
+      setClass(btn, "hidden", false);
       if (left <= 0) {{
         btn.disabled = false;
-        btn.textContent = `Resend (${{resendNextLabel}})`;
+        btn.textContent = "Resend (" + resendNextLabel + ")";
         return;
       }}
       btn.disabled = true;
-      btn.textContent = `Resend (${{left}}s)`;
-      resendTimer = setInterval(() => {{
+      btn.textContent = "Resend (" + left + "s)";
+      resendTimer = setInterval(function () {{
         left -= 1;
         if (left <= 0 || sessionEnded) {{
           clearInterval(resendTimer);
           if (!sessionEnded) {{
             btn.disabled = false;
-            btn.textContent = `Resend (${{resendNextLabel}})`;
+            btn.textContent = "Resend (" + resendNextLabel + ")";
           }}
         }} else {{
-          btn.textContent = `Resend (${{left}}s)`;
+          btn.textContent = "Resend (" + left + "s)";
         }}
       }}, 1000);
     }}
-    async function changePhone() {{
-      clearInterval(resendTimer);
-      clearMsg();
-      try {{ await postJson(`/auth/${{TOKEN}}/reset-phone`, {{}}); }} catch (_) {{}}
-      switchMode("phone");
+    function httpJson(method, path, body, onSuccess, onError) {{
+      try {{
+        var xhr = new XMLHttpRequest();
+        xhr.open(method, path, true);
+        xhr.timeout = 30000;
+        if (method !== "GET") {{
+          xhr.setRequestHeader("Content-Type", "application/json");
+        }}
+        xhr.onreadystatechange = function () {{
+          if (xhr.readyState !== 4) return;
+          var data = {{}};
+          try {{
+            data = xhr.responseText ? JSON.parse(xhr.responseText) : {{}};
+          }} catch (_e) {{
+            data = {{}};
+          }}
+          if (xhr.status >= 200 && xhr.status < 300) {{
+            onSuccess(data);
+          }} else {{
+            onError(new Error(data.detail || ("Request failed (" + xhr.status + ")")));
+          }}
+        }};
+        xhr.onerror = function () {{
+          onError(new Error("Network error. Check your connection and try again."));
+        }};
+        xhr.ontimeout = function () {{
+          onError(new Error("Request timed out. Please try again."));
+        }};
+        xhr.send(method === "GET" ? null : JSON.stringify(body || {{}}));
+      }} catch (err) {{
+        onError(err);
+      }}
     }}
-    async function useSessionFallback() {{
+    function setBusy(btnId, label, busy) {{
+      var btn = document.getElementById(btnId);
+      if (!btn) return;
+      if (busy) {{
+        if (!btn.getAttribute("data-orig")) btn.setAttribute("data-orig", btn.textContent);
+        btn.disabled = true;
+        btn.textContent = label;
+      }} else {{
+        btn.disabled = false;
+        btn.textContent = btn.getAttribute("data-orig") || label;
+      }}
+    }}
+    function changePhone() {{
       clearInterval(resendTimer);
       clearMsg();
-      try {{ await postJson(`/auth/${{TOKEN}}/reset-phone`, {{}}); }} catch (_) {{}}
-      switchMode("session");
+      httpJson("POST", "/auth/" + TOKEN + "/reset-phone", {{}}, function () {{ switchMode("phone"); }}, function () {{ switchMode("phone"); }});
+    }}
+    function useSessionFallback() {{
+      clearInterval(resendTimer);
+      clearMsg();
+      httpJson("POST", "/auth/" + TOKEN + "/reset-phone", {{}}, function () {{ switchMode("session"); }}, function () {{ switchMode("session"); }});
     }}
     (function restoreInitialStep() {{
       if (INITIAL_STEP === "awaiting_code") {{
@@ -1291,106 +1491,148 @@ def render_auth_page(
     }})();
     function switchMode(mode) {{
       clearMsg();
-      document.getElementById("tab-phone").classList.toggle("active", mode === "phone");
-      document.getElementById("tab-session").classList.toggle("active", mode === "session");
-      showStep(mode === "phone" ? "step-phone" : "step-session");
-    }}
-    async function withBusy(btnId, label, fn) {{
-      const btn = document.getElementById(btnId);
-      const prev = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = label;
-      try {{ await fn(); }} finally {{ btn.disabled = false; btn.textContent = prev; }}
-    }}
-    async function postJson(path, body) {{
-      const res = await fetch(path, {{
-        method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify(body)
-      }});
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Request failed");
-      return data;
-    }}
-    async function sendCode() {{
-      await withBusy("btn-send-code", "Sending...", async () => {{
-        try {{
-          const phone = document.getElementById("phone").value.trim();
-          if (!/^\\+[1-9][0-9]{{6,14}}$/.test(phone)) {{
-            throw new Error("Enter a valid phone number with country code (e.g., +919876543210).");
-          }}
-          const data = await postJson(`/auth/${{TOKEN}}/send-code`, {{ phone_number: phone }});
-          showMsg(data.message || "Verification code requested.", false);
-          showStep("step-code");
-          setupResendButton(data);
-        }} catch (e) {{ showMsg(e.message, true); }}
-      }});
-    }}
-    async function resendCode() {{
-      const btn = document.getElementById("btn-resend-code");
-      const prev = btn ? btn.textContent : "Resend Code";
-      if (btn) {{ btn.disabled = true; btn.textContent = "Resending..."; }}
-      try {{
-        const data = await postJson(`/auth/${{TOKEN}}/resend-code`, {{}});
-        showMsg(data.message || "Verification code resent.", false);
-        setupResendButton(data);
-      }} catch (e) {{
-        showMsg(e.message, true);
-        if (btn) {{ btn.disabled = false; btn.textContent = prev; }}
+      setClass(document.getElementById("tab-phone"), "active", mode === "phone");
+      setClass(document.getElementById("tab-qr"), "active", mode === "qr");
+      setClass(document.getElementById("tab-session"), "active", mode === "session");
+      if (mode === "qr") {{
+        showStep("step-qr");
+        startQrLogin();
+      }} else if (mode === "session") {{
+        showStep("step-session");
+      }} else {{
+        showStep("step-phone");
       }}
     }}
-    async function importSession() {{
-      await withBusy("btn-import-session", "Validating & Connecting...", async () => {{
-        try {{
-          const session_string = document.getElementById("session-str").value.trim();
-          if (!/^[A-Za-z0-9_=-]{{50,2048}}$/.test(session_string)) {{
-            throw new Error("Invalid session string format.");
-          }}
-          await postJson(`/auth/${{TOKEN}}/import-session`, {{ session_string }});
-          showMsg("Session string verified and connected!", false);
+    function startQrLogin() {{
+      stopQrPoll();
+      var frame = document.getElementById("qr-frame");
+      if (frame) frame.innerHTML = '<div class="qr-placeholder">Generating QR code...</div>';
+      setBusy("btn-qr-refresh", "Generating...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/qr/start", {{}}, function (data) {{
+        setBusy("btn-qr-refresh", "Refresh QR Code", false);
+        if (frame && data.qr_data_uri) {{
+          frame.innerHTML = '<img src="' + data.qr_data_uri + '" alt="Telegram QR Login" />';
+        }}
+        showMsg("Scan the QR code in your Telegram app (Devices -> Link Desktop Device).", false);
+        qrPollTimer = setInterval(pollQrStatus, 1800);
+      }}, function (e) {{
+        setBusy("btn-qr-refresh", "Refresh QR Code", false);
+        if (frame) frame.innerHTML = '<div class="qr-placeholder">Failed to load QR code.</div>';
+        showMsg(e.message, true);
+      }});
+    }}
+    function pollQrStatus() {{
+      if (sessionEnded) {{ stopQrPoll(); return; }}
+      httpJson("GET", "/auth/" + TOKEN + "/qr/status", null, function (data) {{
+        if (data.status === "completed") {{
+          stopQrPoll();
+          showMsg("QR code verified and account connected!", false);
           showStep("step-done");
-        }} catch (e) {{ showMsg(e.message, true); }}
+        }} else if (data.status === "password_required") {{
+          stopQrPoll();
+          showMsg("Two-step verification is enabled. Enter your password.", false);
+          showStep("step-password");
+        }} else if (data.status === "expired") {{
+          stopQrPoll();
+          showMsg("QR code expired. Click Refresh QR Code to generate a new one.", true);
+        }} else if (data.status === "error") {{
+          stopQrPoll();
+          showMsg(data.error || "QR login failed.", true);
+        }}
+      }}, function () {{}});
+    }}
+    function sendCode() {{
+      var phone = trimStr(document.getElementById("phone").value);
+      if (!/^\\+[1-9][0-9]{{6,14}}$/.test(phone)) {{
+        showMsg("Enter a valid phone number with country code (e.g., +919876543210).", true);
+        return;
+      }}
+      setBusy("btn-send-code", "Sending...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/send-code", {{
+        phone_number: phone,
+        client_type: selectedClient
+      }}, function (data) {{
+        setBusy("btn-send-code", "Send Verification Code", false);
+        showMsg(data.message || "Verification code requested.", false);
+        showStep("step-code");
+        setupResendButton(data);
+      }}, function (e) {{
+        setBusy("btn-send-code", "Send Verification Code", false);
+        showMsg(e.message, true);
       }});
     }}
-    async function verifyCode() {{
-      await withBusy("btn-verify-code", "Verifying...", async () => {{
-        try {{
-          const code = document.getElementById("code").value.trim();
-          if (!/^[0-9]{{4,8}}$/.test(code)) {{
-            throw new Error("Enter a valid numeric verification code.");
-          }}
-          const data = await postJson(`/auth/${{TOKEN}}/verify-code`, {{ code }});
-          if (data.status === "password_required") {{
-            showMsg("Two-step verification is enabled. Enter your password.", false);
-            showStep("step-password");
-          }} else {{
-            showMsg("Authenticated!", false);
-            showStep("step-done");
-          }}
-        }} catch (e) {{ showMsg(e.message, true); }}
+    function resendCode() {{
+      setBusy("btn-resend-code", "Resending...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/resend-code", {{}}, function (data) {{
+        setBusy("btn-resend-code", "Resend Code", false);
+        showMsg(data.message || "Verification code resent.", false);
+        setupResendButton(data);
+      }}, function (e) {{
+        setBusy("btn-resend-code", "Resend Code", false);
+        showMsg(e.message, true);
       }});
     }}
-    async function verifyPassword() {{
-      await withBusy("btn-verify-pw", "Signing In...", async () => {{
-        try {{
-          const password = document.getElementById("password").value;
-          await postJson(`/auth/${{TOKEN}}/verify-password`, {{ password }});
+    function importSession() {{
+      var session_string = trimStr(document.getElementById("session-str").value);
+      if (!/^[A-Za-z0-9_=-]{{50,2048}}$/.test(session_string)) {{
+        showMsg("Invalid session string format.", true);
+        return;
+      }}
+      setBusy("btn-import-session", "Validating & Connecting...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/import-session", {{ session_string: session_string }}, function () {{
+        setBusy("btn-import-session", "Connect with Session String", false);
+        showMsg("Session string verified and connected!", false);
+        showStep("step-done");
+      }}, function (e) {{
+        setBusy("btn-import-session", "Connect with Session String", false);
+        showMsg(e.message, true);
+      }});
+    }}
+    function verifyCode() {{
+      var code = trimStr(document.getElementById("code").value);
+      if (!/^[0-9]{{4,8}}$/.test(code)) {{
+        showMsg("Enter a valid numeric verification code.", true);
+        return;
+      }}
+      setBusy("btn-verify-code", "Verifying...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/verify-code", {{ code: code }}, function (data) {{
+        setBusy("btn-verify-code", "Verify Code", false);
+        if (data.status === "password_required") {{
+          showMsg("Two-step verification is enabled. Enter your password.", false);
+          showStep("step-password");
+        }} else {{
           showMsg("Authenticated!", false);
           showStep("step-done");
-        }} catch (e) {{ showMsg(e.message, true); }}
+        }}
+      }}, function (e) {{
+        setBusy("btn-verify-code", "Verify Code", false);
+        showMsg(e.message, true);
       }});
     }}
-    async function cancelAuth() {{
-      try {{
-        await postJson(`/auth/${{TOKEN}}/cancel`, {{}});
+    function verifyPassword() {{
+      var password = document.getElementById("password").value;
+      setBusy("btn-verify-pw", "Signing In...", true);
+      httpJson("POST", "/auth/" + TOKEN + "/verify-password", {{ password: password }}, function () {{
+        setBusy("btn-verify-pw", "Complete Sign-In", false);
+        showMsg("Authenticated!", false);
+        showStep("step-done");
+      }}, function (e) {{
+        setBusy("btn-verify-pw", "Complete Sign-In", false);
+        showMsg(e.message, true);
+      }});
+    }}
+    function cancelAuth() {{
+      httpJson("POST", "/auth/" + TOKEN + "/cancel", {{}}, function () {{
         clearInterval(countdownTimer);
         lockForm();
         showMsg("Authentication session cancelled.", true);
-      }} catch (e) {{ showMsg(e.message, true); }}
+      }}, function (e) {{
+        showMsg(e.message, true);
+      }});
     }}
     document.getElementById("phone").addEventListener("input", function () {{
-      const hadPlus = this.value.startsWith("+");
-      const digits = this.value.replace(/[^0-9]/g, "");
+      var hadPlus = this.value.indexOf("+") === 0;
+      var digits = this.value.replace(/[^0-9]/g, "");
       this.value = (hadPlus ? "+" : (digits ? "+" : "")) + digits.slice(0, 15);
     }});
     document.getElementById("code").addEventListener("input", function () {{
@@ -1399,9 +1641,9 @@ def render_auth_page(
     document.getElementById("session-str").addEventListener("input", function () {{
       this.value = this.value.replace(/[^A-Za-z0-9_=-]/g, "");
     }});
-    document.getElementById("phone").addEventListener("keydown", e => {{ if (e.key === "Enter") sendCode(); }});
-    document.getElementById("code").addEventListener("keydown", e => {{ if (e.key === "Enter") verifyCode(); }});
-    document.getElementById("password").addEventListener("keydown", e => {{ if (e.key === "Enter") verifyPassword(); }});
+    document.getElementById("phone").addEventListener("keydown", function (e) {{ if ((e.keyCode || 0) === 13 || e.key === "Enter") sendCode(); }});
+    document.getElementById("code").addEventListener("keydown", function (e) {{ if ((e.keyCode || 0) === 13 || e.key === "Enter") verifyCode(); }});
+    document.getElementById("password").addEventListener("keydown", function (e) {{ if ((e.keyCode || 0) === 13 || e.key === "Enter") verifyPassword(); }});
   </script>
 </body>
 </html>"""
@@ -1412,7 +1654,8 @@ def render_error_page(message: str) -> str:
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
   <title>Authentication Unavailable</title>
 {_FONT_HEAD_LINKS}
   <style>

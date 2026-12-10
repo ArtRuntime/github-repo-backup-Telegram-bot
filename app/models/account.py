@@ -48,6 +48,13 @@ class TelegramAccount(BaseModel):
     last_error: Optional[str] = Field(default=None)
 
 
+class AuthClientType(str, Enum):
+    """Telegram MTProto client library used for interactive login."""
+
+    KURIGRAM = "kurigram"
+    TELETHON = "telethon"
+
+
 class AuthSessionPurpose(str, Enum):
     """Purpose of a short-lived web authentication session."""
 
@@ -74,6 +81,7 @@ class AuthSession(BaseModel):
 
     token: str = Field(..., description="Cryptographically random single-use URL token")
     purpose: AuthSessionPurpose = Field(default=AuthSessionPurpose.ADD)
+    client_type: AuthClientType = Field(default=AuthClientType.KURIGRAM)
     target_account_id: Optional[str] = Field(
         default=None, description="Account ID when purpose is REAUTH"
     )

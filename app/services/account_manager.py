@@ -20,6 +20,10 @@ from typing import Any, Awaitable, Callable, Optional
 
 from pyrogram import Client
 from pyrogram.enums import ParseMode, SentCodeType
+from pyrogram.storage import Storage as PyrogramStorage
+import segno
+from telethon import TelegramClient, errors as telethon_errors, functions as telethon_functions
+from telethon.sessions import StringSession
 from pyrogram.errors import (
     AuthKeyUnregistered,
     BadRequest,
@@ -51,6 +55,7 @@ from app.bot.formatters import append_html_suffix_safely, format_archive_caption
 from app.db.mongo import MongoStore
 from app.models.account import (
     AccountStatus,
+    AuthClientType,
     AuthSession,
     AuthSessionPurpose,
     AuthSessionStep,
@@ -82,11 +87,16 @@ class DuplicateAccountError(AuthFlowError):
 @dataclass
 class PendingAuthState:
     token: str
-    client: Client
+    client: Any
+    client_type: AuthClientType = AuthClientType.KURIGRAM
     phone_number: Optional[str] = None
     phone_code_hash: Optional[str] = None
     last_code_info: Optional[dict[str, Any]] = None
     resend_available_at_ms: int = 0
+    qr_login: Any = None
+    qr_wait_task: Optional[asyncio.Task[None]] = None
+    qr_status: str = "idle"
+    qr_error: Optional[str] = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -129,6 +139,7 @@ class AccountManager:
 
         self._runtimes: dict[str, AccountRuntime] = {}
         self._pending_auth: dict[str, PendingAuthState] = {}
+        self._qr_final_results: dict[str, dict[str, str]] = {}
         self._download_semaphore: Optional[asyncio.Semaphore] = None
         self._notify_admin: Optional[NotifyAdminCallback] = None
         self._notify_all_admins: Optional[NotifyAllAdminsCallback] = None
@@ -546,6 +557,7 @@ class AccountManager:
         admin_id: int,
         notify_chat_id: int,
         purpose: AuthSessionPurpose = AuthSessionPurpose.ADD,
+        client_type: AuthClientType = AuthClientType.KURIGRAM,
         target_account_id: Optional[str] = None,
     ) -> AuthSession:
         old_sessions = await self._store.pop_admin_auth_sessions(admin_id)
@@ -576,6 +588,7 @@ class AccountManager:
         session = AuthSession(
             token=token,
             purpose=purpose,
+            client_type=client_type,
             target_account_id=target_account_id,
             requested_by_admin_id=admin_id,
             notify_chat_id=notify_chat_id,
@@ -773,65 +786,140 @@ class AccountManager:
             "message": message,
         }
 
-    async def auth_send_code(self, token: str, phone_number: str) -> dict[str, Any]:
-        await self._validate_auth_session(token)
+    @staticmethod
+    def _describe_telethon_sent_code(sent: Any, masked_phone: str) -> dict[str, Any]:
+        code_type = getattr(sent, "type", None)
+        next_type_obj = getattr(sent, "next_type", None)
+        timeout = getattr(sent, "timeout", None)
+        t_name = type(code_type).__name__ if code_type is not None else "Unknown"
+        n_name = type(next_type_obj).__name__ if next_type_obj is not None else None
+        delivery = t_name.replace("SentCodeType", "").lower() or "unknown"
+        next_type = n_name.replace("CodeType", "").lower() if n_name else None
+
+        if "App" in t_name:
+            message = (
+                f"Code sent to {masked_phone} inside your Telegram app "
+                "(check the official Telegram service chat +42777 / 777000, not SMS)."
+            )
+        elif "Sms" in t_name:
+            message = f"Verification code sent via SMS to {masked_phone}."
+        elif "Call" in t_name:
+            message = f"Telegram is calling {masked_phone} to deliver the verification code."
+        elif "Email" in t_name:
+            message = (
+                f"Verification code for {masked_phone} was sent to your Telegram Login Email "
+                "(not Telegram chat). Check your email inbox/spam."
+            )
+        elif "Fragment" in t_name:
+            message = f"Verification code for {masked_phone} was sent via Fragment (check fragment.com)."
+        elif "Firebase" in t_name:
+            message = (
+                "Telegram required official Android Firebase attestation, which cannot run on a web login. "
+                "Try Resend Code, QR Code Login, or Session String instead."
+            )
+        else:
+            message = (
+                f"Verification code requested for {masked_phone} via {delivery}. "
+                "Check your Telegram app (+42777 / 777000) or SMS."
+            )
+
+        return {
+            "status": "code_sent",
+            "delivery_type": delivery,
+            "next_type": next_type,
+            "timeout": int(timeout) if isinstance(timeout, int) and timeout > 0 else 0,
+            "masked_phone": masked_phone,
+            "message": message,
+        }
+
+    async def auth_send_code(
+        self, token: str, phone_number: str, client_type: Optional[str] = None
+    ) -> dict[str, Any]:
+        session = await self._validate_auth_session(token)
         cleaned_phone = phone_number.strip().replace(" ", "").replace("-", "")
         if not re.match(r"^\+[1-9]\d{6,14}$", cleaned_phone):
             raise AuthFlowError("Invalid phone number. Include the country code (e.g., +15551234567).")
 
+        chosen_type = session.client_type
+        if client_type:
+            try:
+                chosen_type = AuthClientType(client_type.strip().lower())
+            except ValueError as exc:
+                raise AuthFlowError("Unsupported Telegram client selection.") from exc
+            if chosen_type != session.client_type:
+                await self._store.update_auth_session(token, client_type=chosen_type.value)
+
         await self._cleanup_pending_auth(token)
 
-        client = Client(
-            name=f"auth_{secrets.token_hex(6)}",
-            api_id=self._api_id,
-            api_hash=self._api_hash,
-            in_memory=True,
-            no_updates=True,
+        if chosen_type == AuthClientType.TELETHON:
+            client: Any = TelegramClient(StringSession(), self._api_id, self._api_hash)
+        else:
+            client = Client(
+                name=f"auth_{secrets.token_hex(6)}",
+                api_id=self._api_id,
+                api_hash=self._api_hash,
+                in_memory=True,
+                no_updates=True,
+            )
+
+        pending = PendingAuthState(
+            token=token,
+            client=client,
+            client_type=chosen_type,
+            phone_number=cleaned_phone,
         )
-        pending = PendingAuthState(token=token, client=client, phone_number=cleaned_phone)
         self._pending_auth[token] = pending
 
         async with pending.lock:
             try:
                 await client.connect()
-                sent = await client.send_code(cleaned_phone)
+                if chosen_type == AuthClientType.TELETHON:
+                    sent = await client.send_code_request(cleaned_phone)
+                    info = self._describe_telethon_sent_code(sent, mask_phone_number(cleaned_phone))
+                else:
+                    sent = await client.send_code(cleaned_phone)
+                    info = self._describe_sent_code(sent, mask_phone_number(cleaned_phone))
                 pending.phone_code_hash = sent.phone_code_hash
                 await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_CODE)
-                info = self._describe_sent_code(sent, mask_phone_number(cleaned_phone))
+                info["client_type"] = chosen_type.value
                 pending.last_code_info = dict(info)
                 pending.resend_available_at_ms = int(time.time() * 1000) + int(info["timeout"]) * 1000
-                dc_id = getattr(getattr(client, "session", None), "dc_id", "?")
                 logger.info(
-                    "Telegram auth code sent (dc=%s, delivery=%s, next=%s, timeout=%ss).",
-                    dc_id,
+                    "Telegram auth code sent (client=%s, delivery=%s, next=%s, timeout=%ss).",
+                    chosen_type.value,
                     info["delivery_type"],
                     info["next_type"],
                     info["timeout"],
                 )
                 return info
-            except PhoneNumberInvalid as exc:
+            except (PhoneNumberInvalid, telethon_errors.PhoneNumberInvalidError) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError("Invalid Telegram phone number. Verify country code and digits.") from exc
-            except PhoneNumberUnoccupied as exc:
+            except (PhoneNumberUnoccupied, telethon_errors.PhoneNumberUnoccupiedError) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError("No Telegram account exists for this phone number.") from exc
-            except PhoneNumberBanned as exc:
+            except (PhoneNumberBanned, telethon_errors.PhoneNumberBannedError) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError("This Telegram phone number is banned.") from exc
-            except PhoneNumberFlood as exc:
+            except (PhoneNumberFlood, telethon_errors.PhoneNumberFloodError) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(
-                    "Too many login attempts for this number. Wait before retrying or use Session String."
+                    "Too many login attempts for this number. Wait before retrying, use QR Code, or use Session String."
                 ) from exc
-            except (SendCodeUnavailable, SmsCodeCreateFailed) as exc:
+            except (
+                SendCodeUnavailable,
+                SmsCodeCreateFailed,
+                telethon_errors.SendCodeUnavailableError,
+            ) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(
                     "Telegram could not send an SMS/App code to this number right now. "
-                    "Use the Session String tab instead."
+                    "Use QR Code Login or the Session String tab instead."
                 ) from exc
-            except FloodWait as exc:
+            except (FloodWait, telethon_errors.FloodWaitError) as exc:
                 await self._cleanup_pending_auth(token)
-                raise AuthFlowError(f"Telegram rate limit: please wait {exc.value} seconds.") from exc
+                wait_s = getattr(exc, "value", getattr(exc, "seconds", 60))
+                raise AuthFlowError(f"Telegram rate limit: please wait {wait_s} seconds.") from exc
             except Exception as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError(f"Failed to send verification code: {type(exc).__name__}") from exc
@@ -844,26 +932,44 @@ class AccountManager:
 
         async with pending.lock:
             try:
-                sent = await pending.client.resend_code(
-                    pending.phone_number,
-                    pending.phone_code_hash,
-                )
+                if pending.client_type == AuthClientType.TELETHON:
+                    sent = await pending.client(
+                        telethon_functions.auth.ResendCodeRequest(
+                            pending.phone_number,
+                            pending.phone_code_hash,
+                        )
+                    )
+                    info = self._describe_telethon_sent_code(sent, mask_phone_number(pending.phone_number))
+                else:
+                    sent = await pending.client.resend_code(
+                        pending.phone_number,
+                        pending.phone_code_hash,
+                    )
+                    info = self._describe_sent_code(sent, mask_phone_number(pending.phone_number))
                 pending.phone_code_hash = sent.phone_code_hash
-                info = self._describe_sent_code(sent, mask_phone_number(pending.phone_number))
+                info["client_type"] = pending.client_type.value
                 pending.last_code_info = dict(info)
                 pending.resend_available_at_ms = int(time.time() * 1000) + int(info["timeout"]) * 1000
                 logger.info(
-                    "Telegram auth code resent (delivery=%s, next=%s, timeout=%ss).",
+                    "Telegram auth code resent (client=%s, delivery=%s, next=%s, timeout=%ss).",
+                    pending.client_type.value,
                     info["delivery_type"],
                     info["next_type"],
                     info["timeout"],
                 )
                 return info
-            except FloodWait as exc:
-                raise AuthFlowError(f"Please wait {exc.value} seconds before resending.") from exc
-            except (SendCodeUnavailable, SmsCodeCreateFailed, BadRequest) as exc:
+            except (FloodWait, telethon_errors.FloodWaitError) as exc:
+                wait_s = getattr(exc, "value", getattr(exc, "seconds", 60))
+                raise AuthFlowError(f"Please wait {wait_s} seconds before resending.") from exc
+            except (
+                SendCodeUnavailable,
+                SmsCodeCreateFailed,
+                BadRequest,
+                telethon_errors.SendCodeUnavailableError,
+                telethon_errors.RPCError,
+            ) as exc:
                 raise AuthFlowError(
-                    f"Resend unavailable ({type(exc).__name__}). Try the Session String tab instead."
+                    f"Resend unavailable ({type(exc).__name__}). Try QR Code Login or the Session String tab instead."
                 ) from exc
 
     async def get_auth_ui_state(self, token: str, session: AuthSession) -> dict[str, Any]:
@@ -874,24 +980,31 @@ class AccountManager:
                 info = dict(pending.last_code_info or {})
                 rem_ms = max(0, pending.resend_available_at_ms - int(time.time() * 1000))
                 info["timeout"] = math.ceil(rem_ms / 1000) if rem_ms > 0 else 0
-                return {"step": AuthSessionStep.AWAITING_CODE.value, "code_info": info}
+                return {
+                    "step": AuthSessionStep.AWAITING_CODE.value,
+                    "client_type": pending.client_type.value,
+                    "code_info": info,
+                }
             await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PHONE)
             return {
                 "step": AuthSessionStep.AWAITING_PHONE.value,
+                "client_type": session.client_type.value,
                 "notice": "Session was reset after a server restart. Enter your phone number to request a new code.",
             }
         if session.step == AuthSessionStep.AWAITING_PASSWORD:
             if pending and pending.client:
                 return {
                     "step": AuthSessionStep.AWAITING_PASSWORD.value,
+                    "client_type": pending.client_type.value,
                     "notice": "Two-step verification is enabled. Enter your password.",
                 }
             await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PHONE)
             return {
                 "step": AuthSessionStep.AWAITING_PHONE.value,
+                "client_type": session.client_type.value,
                 "notice": "Session was reset after a server restart. Please sign in again.",
             }
-        return {"step": session.step.value}
+        return {"step": session.step.value, "client_type": session.client_type.value}
 
     async def reset_auth_to_phone(self, token: str) -> None:
         await self._validate_auth_session(token)
@@ -910,12 +1023,19 @@ class AccountManager:
 
         async with pending.lock:
             try:
-                await pending.client.sign_in(
-                    pending.phone_number,
-                    pending.phone_code_hash,
-                    cleaned_code,
-                )
-            except SessionPasswordNeeded:
+                if pending.client_type == AuthClientType.TELETHON:
+                    await pending.client.sign_in(
+                        phone=pending.phone_number,
+                        code=cleaned_code,
+                        phone_code_hash=pending.phone_code_hash,
+                    )
+                else:
+                    await pending.client.sign_in(
+                        pending.phone_number,
+                        pending.phone_code_hash,
+                        cleaned_code,
+                    )
+            except (SessionPasswordNeeded, telethon_errors.SessionPasswordNeededError):
                 await self._store.update_auth_session(
                     token, step=AuthSessionStep.AWAITING_PASSWORD
                 )
@@ -923,14 +1043,15 @@ class AccountManager:
                     "status": "password_required",
                     "step": AuthSessionStep.AWAITING_PASSWORD.value,
                 }
-            except PhoneCodeInvalid as exc:
+            except (PhoneCodeInvalid, telethon_errors.PhoneCodeInvalidError) as exc:
                 raise AuthFlowError("Incorrect verification code. Please try again.") from exc
-            except PhoneCodeExpired as exc:
+            except (PhoneCodeExpired, telethon_errors.PhoneCodeExpiredError) as exc:
                 await self._cleanup_pending_auth(token)
                 raise AuthFlowError("Verification code expired. Please restart authentication.") from exc
-            except FloodWait as exc:
-                raise AuthFlowError(f"Telegram rate limit: please wait {exc.value} seconds.") from exc
-            except BadRequest as exc:
+            except (FloodWait, telethon_errors.FloodWaitError) as exc:
+                wait_s = getattr(exc, "value", getattr(exc, "seconds", 60))
+                raise AuthFlowError(f"Telegram rate limit: please wait {wait_s} seconds.") from exc
+            except (BadRequest, telethon_errors.RPCError) as exc:
                 raise AuthFlowError(f"Telegram rejected code: {exc}") from exc
 
             account = await self._finalize_auth(session, pending)
@@ -1013,16 +1134,110 @@ class AccountManager:
 
         async with pending.lock:
             try:
-                await pending.client.check_password(password)
-            except PasswordHashInvalid as exc:
+                if pending.client_type == AuthClientType.TELETHON:
+                    await pending.client.sign_in(password=password)
+                else:
+                    await pending.client.check_password(password)
+            except (PasswordHashInvalid, telethon_errors.PasswordHashInvalidError) as exc:
                 raise AuthFlowError("Incorrect two-step verification password.") from exc
-            except FloodWait as exc:
-                raise AuthFlowError(f"Telegram rate limit: please wait {exc.value} seconds.") from exc
-            except BadRequest as exc:
+            except (FloodWait, telethon_errors.FloodWaitError) as exc:
+                wait_s = getattr(exc, "value", getattr(exc, "seconds", 60))
+                raise AuthFlowError(f"Telegram rate limit: please wait {wait_s} seconds.") from exc
+            except (BadRequest, telethon_errors.RPCError) as exc:
                 raise AuthFlowError(f"Authentication failed: {exc}") from exc
 
             account = await self._finalize_auth(session, pending)
             return {"status": "completed", "account_id": account.account_id}
+
+    async def auth_qr_start(self, token: str) -> dict[str, Any]:
+        """Start a Telegram QR-code login session and wait asynchronously for scan."""
+        session = await self._validate_auth_session(token)
+        self._qr_final_results.pop(token, None)
+        await self._cleanup_pending_auth(token)
+
+        t_client = TelegramClient(StringSession(), self._api_id, self._api_hash)
+        pending = PendingAuthState(
+            token=token,
+            client=t_client,
+            client_type=AuthClientType.TELETHON,
+            qr_status="pending",
+        )
+        self._pending_auth[token] = pending
+
+        try:
+            await t_client.connect()
+            qr_login = await t_client.qr_login()
+            pending.qr_login = qr_login
+        except Exception as exc:
+            await self._cleanup_pending_auth(token)
+            raise AuthFlowError(f"Failed to generate QR login token: {type(exc).__name__}") from exc
+
+        qr_svg_uri = segno.make(qr_login.url).svg_data_uri(
+            scale=6,
+            border=2,
+            dark="#0f172a",
+            light="#ffffff",
+        )
+        expires_sec = max(
+            15.0,
+            (qr_login.expires - utc_now()).total_seconds()
+            if getattr(qr_login, "expires", None)
+            else 30.0,
+        )
+
+        async def _wait_qr_scan() -> None:
+            try:
+                await qr_login.wait(timeout=expires_sec)
+                async with pending.lock:
+                    account = await self._finalize_auth(session, pending)
+                    pending.qr_status = "completed"
+                    self._qr_final_results[token] = {
+                        "status": "completed",
+                        "account_id": account.account_id,
+                    }
+            except telethon_errors.SessionPasswordNeededError:
+                pending.qr_status = "password_required"
+                await self._store.update_auth_session(token, step=AuthSessionStep.AWAITING_PASSWORD)
+            except asyncio.TimeoutError:
+                pending.qr_status = "expired"
+                await self._cleanup_pending_auth(token)
+            except asyncio.CancelledError:
+                return
+            except (DuplicateAccountError, AuthFlowError) as exc:
+                pending.qr_status = "error"
+                pending.qr_error = str(exc)
+                self._qr_final_results[token] = {"status": "error", "error": str(exc)}
+                await self._cleanup_pending_auth(token)
+            except Exception as exc:
+                pending.qr_status = "error"
+                pending.qr_error = f"QR login failed: {type(exc).__name__}"
+                self._qr_final_results[token] = {
+                    "status": "error",
+                    "error": pending.qr_error,
+                }
+                await self._cleanup_pending_auth(token)
+
+        pending.qr_wait_task = asyncio.create_task(_wait_qr_scan(), name=f"qr-auth-{token[:8]}")
+        return {
+            "status": "pending",
+            "qr_data_uri": qr_svg_uri,
+            "qr_url": qr_login.url,
+            "expires_in": int(expires_sec),
+        }
+
+    async def auth_qr_status(self, token: str) -> dict[str, Any]:
+        """Return current QR scan status for browser polling."""
+        final = self._qr_final_results.get(token)
+        if final:
+            return dict(final)
+        await self._validate_auth_session(token)
+        pending = self._pending_auth.get(token)
+        if not pending or pending.qr_status == "idle":
+            return {"status": "idle"}
+        return {
+            "status": pending.qr_status,
+            "error": pending.qr_error,
+        }
 
     async def cancel_auth_session(self, token: str, *, edit_bot_message: bool = True) -> None:
         task = self._auth_expiry_tasks.pop(token, None)
@@ -1041,10 +1256,38 @@ class AccountManager:
     async def _cleanup_pending_auth(self, token: str) -> None:
         pending = self._pending_auth.pop(token, None)
         if pending:
+            if pending.qr_wait_task and not pending.qr_wait_task.done():
+                if pending.qr_wait_task is not asyncio.current_task():
+                    pending.qr_wait_task.cancel()
             try:
                 await pending.client.disconnect()
             except Exception:
                 pass
+
+    async def _export_kurigram_session_and_me(
+        self, pending: PendingAuthState
+    ) -> tuple[Any, str, Optional[str]]:
+        if pending.client_type == AuthClientType.TELETHON:
+            me = await pending.client.get_me()
+            if not me or not getattr(me, "id", None):
+                raise AuthFlowError("Telegram did not return an authenticated user.")
+            dc_id = int(pending.client.session.dc_id)
+            auth_key = pending.client.session.auth_key.key
+            packed = struct.pack(
+                PyrogramStorage.SESSION_STRING_FORMAT,
+                dc_id,
+                int(self._api_id),
+                False,
+                auth_key,
+                int(me.id),
+                bool(getattr(me, "bot", False)),
+            )
+            raw_session_string = base64.urlsafe_b64encode(packed).decode().rstrip("=")
+            return me, raw_session_string, getattr(me, "phone", None)
+
+        me = await pending.client.get_me()
+        raw_session_string = await pending.client.export_session_string()
+        return me, raw_session_string, getattr(me, "phone_number", None)
 
     async def _finalize_auth(
         self, session: AuthSession, pending: PendingAuthState
@@ -1053,17 +1296,16 @@ class AccountManager:
         if task and not task.done():
             task.cancel()
         try:
-            me = await pending.client.get_me()
-            raw_session_string = await pending.client.export_session_string()
+            me, raw_session_string, me_phone = await self._export_kurigram_session_and_me(pending)
         finally:
             await self._cleanup_pending_auth(session.token)
 
         encrypted_session = self._crypto.encrypt(raw_session_string)
         display_name = " ".join(
-            p for p in [me.first_name or "", me.last_name or ""] if p
+            p for p in [getattr(me, "first_name", None) or "", getattr(me, "last_name", None) or ""] if p
         ).strip() or str(me.id)
-        masked = mask_phone_number(me.phone_number or pending.phone_number)
-        is_premium = bool(getattr(me, "is_premium", False))
+        masked = mask_phone_number(me_phone or pending.phone_number)
+        is_premium = bool(getattr(me, "is_premium", False) or getattr(me, "premium", False))
         now = utc_now()
 
         existing = await self._store.get_account_by_telegram_id(me.id)

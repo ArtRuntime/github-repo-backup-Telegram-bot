@@ -9,7 +9,7 @@ from typing import Any, Optional
 from pymongo import AsyncMongoClient, ASCENDING, DESCENDING
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.models.account import AccountStatus, AuthSession, AuthSessionStep, TelegramAccount
+from app.models.account import AccountStatus, AuthClientType, AuthSession, AuthSessionStep, TelegramAccount
 from app.models.commit import CommitInfo
 from app.models.repository import BranchState, RepositoryConfig
 from app.models.settings import AppSettings, WizardState
@@ -222,12 +222,17 @@ class MongoStore:
         token: str,
         *,
         step: Optional[AuthSessionStep] = None,
+        client_type: Optional[AuthClientType | str] = None,
         used: Optional[bool] = None,
         notify_message_id: Optional[int] = None,
     ) -> None:
         fields: dict[str, Any] = {}
         if step is not None:
             fields["step"] = step.value
+        if client_type is not None:
+            fields["client_type"] = (
+                client_type.value if isinstance(client_type, AuthClientType) else str(client_type)
+            )
         if used is not None:
             fields["used"] = used
         if notify_message_id is not None:

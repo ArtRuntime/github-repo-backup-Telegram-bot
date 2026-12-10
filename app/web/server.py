@@ -54,6 +54,7 @@ def _validate_token_str(token: str) -> str:
 
 class PhoneRequest(BaseModel):
     phone_number: str = Field(..., min_length=8, max_length=20)
+    client_type: Optional[str] = Field(default=None, max_length=20)
 
     @field_validator("phone_number")
     @classmethod
@@ -477,6 +478,7 @@ def create_web_app(
                 admin_name=admin_name,
                 admin_id=admin_id,
                 initial_step=ui_state.get("step", session.step.value),
+                initial_client_type=ui_state.get("client_type", session.client_type.value),
                 initial_code_info=ui_state.get("code_info"),
                 initial_notice=ui_state.get("notice"),
             ),
@@ -487,7 +489,27 @@ def create_web_app(
     async def auth_send_code(token: str, payload: PhoneRequest) -> dict[str, Any]:
         _validate_token_str(token)
         try:
-            return await account_manager.auth_send_code(token, payload.phone_number)
+            return await account_manager.auth_send_code(
+                token,
+                payload.phone_number,
+                client_type=payload.client_type,
+            )
+        except AuthFlowError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/auth/{token}/qr/start")
+    async def auth_qr_start(token: str) -> dict[str, Any]:
+        _validate_token_str(token)
+        try:
+            return await account_manager.auth_qr_start(token)
+        except AuthFlowError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/auth/{token}/qr/status")
+    async def auth_qr_status(token: str) -> dict[str, Any]:
+        _validate_token_str(token)
+        try:
+            return await account_manager.auth_qr_status(token)
         except AuthFlowError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
