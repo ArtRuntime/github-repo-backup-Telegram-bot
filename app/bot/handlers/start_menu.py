@@ -7,9 +7,17 @@ import secrets
 
 from pyrogram import Client, filters
 from pyrogram.enums import ParseMode
-from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    Message,
+    ReplyKeyboardMarkup,
+)
 
-from app.bot.context import BotContext, safe_edit_or_reply
+from app.bot.context import BotContext, resolve_telegram_user_target, safe_edit_or_reply
 from app.bot.formatters import e, format_health_report
 from app.bot.keyboards import back_to_menu_keyboard, main_menu_keyboard
 from app.models.account import AccountStatus
@@ -54,7 +62,7 @@ def _help_text() -> str:
         "/githubtokens — Manage multiple GitHub API tokens (rotation)\n"
         "/checkgithubtoken — Check stored GitHub API tokens\n"
         "/users — Manage who can use the bot (Admin only)\n"
-        "/allowuser &lt;user_id&gt; / /revokeuser &lt;user_id&gt; (Admin only)\n"
+        "/allowuser &lt;id_or_@username&gt; / /revokeuser &lt;id_or_@username&gt; (Admin only)\n"
         "/admins — Manage administrator IDs (Admin only)\n"
         "/about — Bot info, open-source repo, and credits\n\n"
         "<i>Open Source: <a href=\"https://github.com/ArtRuntime/github-repo-backup-Telegram-bot\">GitHub</a> | "
@@ -93,10 +101,11 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             msg = await ctx.get_unauthorized_message(client, uid)
             await safe_edit_or_reply(message, msg)
             return
+        is_admin = await ctx.is_admin(uid)
         await safe_edit_or_reply(
             message,
             _welcome_text(),
-            reply_markup=main_menu_keyboard(),
+            reply_markup=main_menu_keyboard(is_admin=is_admin),
         )
 
     @bot.on_message(filters.command("about"))
@@ -118,7 +127,7 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command("health"))
     async def cmd_health(_client: Client, message: Message) -> None:
-        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
+        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
             return
         await _send_health(message, ctx)
 
@@ -312,22 +321,31 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
         await _send_users_menu(message, ctx)
 
     @bot.on_message(filters.command("allowuser"))
-    async def cmd_allowuser(_client: Client, message: Message) -> None:
+    async def cmd_allowuser(client: Client, message: Message) -> None:
         if not await ctx.is_admin(message.from_user.id if message.from_user else None):
             return
         target_id: int | None = None
+        target_label: str = ""
         parts = message.text.split(maxsplit=1)
         if len(parts) >= 2:
-            try:
-                target_id = int(parts[1].strip())
-            except ValueError:
-                await safe_edit_or_reply(message, "Invalid user ID.")
+            target_id, res_msg = await resolve_telegram_user_target(client, parts[1].strip())
+            if target_id is None:
+                await safe_edit_or_reply(message, f"❌ {res_msg}")
                 return
+            target_label = res_msg
         elif message.reply_to_message and message.reply_to_message.from_user:
-            target_id = message.reply_to_message.from_user.id
+            u = message.reply_to_message.from_user
+            target_id = u.id
+            target_label = f"@{u.username}" if getattr(u, "username", None) else str(u.id)
         if target_id is None:
-            await safe_edit_or_reply(
-                message, "Usage: <code>/allowuser &lt;user_id&gt;</code> (or reply to a user's message)."
+            await _start_add_user_prompt(
+                message,
+                client,
+                ctx,
+                message.from_user.id,
+                message.chat.id,
+                step="awaiting_allow_user_id",
+                role_label="Allowed User",
             )
             return
         app_settings = await ctx.store.get_settings()
@@ -336,45 +354,46 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             await ctx.store.save_settings(app_settings)
         await safe_edit_or_reply(
             message,
-            f"✅ User <code>{target_id}</code> can now use the bot.",
+            f"✅ User {html.escape(target_label)} (<code>{target_id}</code>) can now use the bot.",
             reply_markup=back_to_menu_keyboard("menu:users"),
         )
 
     @bot.on_message(filters.command("revokeuser"))
-    async def cmd_revokeuser(_client: Client, message: Message) -> None:
+    async def cmd_revokeuser(client: Client, message: Message) -> None:
         if not await ctx.is_admin(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
-            await safe_edit_or_reply(message, "Usage: <code>/revokeuser &lt;user_id&gt;</code>")
+            await safe_edit_or_reply(message, "Usage: <code>/revokeuser &lt;user_id_or_@username&gt;</code>")
             return
-        try:
-            target_id = int(parts[1].strip())
-        except ValueError:
-            await safe_edit_or_reply(message, "Invalid user ID.")
+        target_id, res_msg = await resolve_telegram_user_target(client, parts[1].strip())
+        if target_id is None:
+            await safe_edit_or_reply(message, f"❌ {res_msg}")
             return
         app_settings = await ctx.store.get_settings()
         app_settings.allowed_user_ids = [uid for uid in app_settings.allowed_user_ids if uid != target_id]
         await ctx.store.save_settings(app_settings)
         await safe_edit_or_reply(
             message,
-            f"✅ Revoked bot access for user <code>{target_id}</code>.",
+            f"✅ Revoked bot access for {html.escape(res_msg)} (<code>{target_id}</code>).",
             reply_markup=back_to_menu_keyboard("menu:users"),
         )
 
     @bot.on_callback_query(filters.regex(r"^menu:(main|health|settings|users|sync_all|help|ghtokens)$"))
     async def cb_menu(_client: Client, query: CallbackQuery) -> None:
+        uid = query.from_user.id
         action = query.data.split(":")[1]
-        if action in ("settings", "users", "ghtokens"):
-            if not await ctx.is_admin(query.from_user.id):
+        if action in ("health", "settings", "users", "ghtokens"):
+            if not await ctx.is_admin(uid):
                 await query.answer("Admin only", show_alert=True)
                 return
-        elif not await ctx.is_authorized(query.from_user.id):
+        elif not await ctx.is_authorized(uid):
             await query.answer("Unauthorized", show_alert=True)
             return
         if action == "sync_all":
-            await query.answer("Syncing all enabled repositories...")
-            repos = await ctx.store.list_repositories(only_enabled=True)
+            await query.answer("Syncing enabled repositories...")
+            owner_filter = None if await ctx.is_admin(uid) else uid
+            repos = await ctx.store.list_repositories(only_enabled=True, owner_id=owner_filter)
             total = 0
             for r in repos:
                 total += await ctx.monitor.sync_repository(r.repo_id)
@@ -388,10 +407,11 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             return
         await query.answer()
         if action == "main":
+            is_admin = await ctx.is_admin(uid)
             await safe_edit_or_reply(
                 query,
                 _welcome_text(),
-                reply_markup=main_menu_keyboard(),
+                reply_markup=main_menu_keyboard(is_admin=is_admin),
             )
         elif action == "health":
             await _send_health(query, ctx)
@@ -470,7 +490,7 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             await _send_github_tokens_menu(query, ctx)
 
     @bot.on_callback_query(filters.regex(r"^users:(.+)$"))
-    async def cb_users(_client: Client, query: CallbackQuery) -> None:
+    async def cb_users(client: Client, query: CallbackQuery) -> None:
         if not await ctx.is_admin(query.from_user.id):
             await query.answer("Admin only", show_alert=True)
             return
@@ -480,20 +500,15 @@ def register_start_menu_handlers(bot: Client, ctx: BotContext) -> None:
             await query.answer()
             step = "awaiting_allow_user_id" if action == "add_allowed" else "awaiting_add_admin_id"
             role_label = "Allowed User" if action == "add_allowed" else "Administrator"
-            await ctx.store.save_wizard_state(
-                WizardState(
-                    user_id=query.from_user.id,
-                    chat_id=query.message.chat.id,
-                    message_id=query.message.id,
-                    wizard_type="access",
-                    step=step,
-                )
-            )
-            await safe_edit_or_reply(
+            await _start_add_user_prompt(
                 query,
-                f"{e(':shield:')} <b>Add {role_label}</b>\n\n"
-                "Send the Telegram numeric user ID (or forward a message from that user):",
-                reply_markup=back_to_menu_keyboard("menu:users"),
+                client,
+                ctx,
+                query.from_user.id,
+                query.message.chat.id,
+                step=step,
+                role_label=role_label,
+                message_id=query.message.id,
             )
         elif action == "remove_allowed" and len(parts) > 2:
             target_id = int(parts[2])
@@ -650,6 +665,65 @@ async def _send_health(target: Message | CallbackQuery, ctx: BotContext) -> None
         ]
     )
     await safe_edit_or_reply(target, text, reply_markup=kb)
+
+
+def _select_users_reply_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton(
+                    "👥 Select Users",
+                    request_users=KeyboardButtonRequestUsers(
+                        button_id=10,
+                        user_is_bot=False,
+                        max_quantity=10,
+                        request_name=True,
+                        request_username=True,
+                    ),
+                ),
+                KeyboardButton("Cancel"),
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        placeholder="Tap Select Users or enter @username / ID...",
+    )
+
+
+async def _start_add_user_prompt(
+    target: Message | CallbackQuery,
+    client: Client,
+    ctx: BotContext,
+    user_id: int,
+    chat_id: int,
+    *,
+    step: str,
+    role_label: str,
+    message_id: int | None = None,
+) -> None:
+    await ctx.store.save_wizard_state(
+        WizardState(
+            user_id=user_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            wizard_type="access",
+            step=step,
+        )
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':shield:')} <b>Add {role_label}</b>\n\n"
+        "• Tap <b>👥 Select Users</b> in the keyboard below to pick user(s) from Telegram,\n"
+        "• Or send their <b>@username</b> (e.g. <code>@username</code>),\n"
+        "• Or send their numeric Telegram <b>user ID</b> / forward a message from them:",
+        reply_markup=back_to_menu_keyboard("menu:users"),
+    )
+    await client.send_message(
+        chat_id=chat_id,
+        text="👇 Tap <b>👥 Select Users</b> to open Telegram's user selector, or type an @username / ID:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_select_users_reply_kb(),
+    )
 
 
 async def _send_users_menu(target: Message | CallbackQuery, ctx: BotContext) -> None:
@@ -813,6 +887,65 @@ async def _send_settings(target: Message | CallbackQuery, ctx: BotContext) -> No
         ]
     )
     await safe_edit_or_reply(target, text, reply_markup=kb)
+
+
+def _select_users_reply_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [
+                KeyboardButton(
+                    "👥 Select Users",
+                    request_users=KeyboardButtonRequestUsers(
+                        button_id=10,
+                        user_is_bot=False,
+                        max_quantity=10,
+                        request_name=True,
+                        request_username=True,
+                    ),
+                ),
+                KeyboardButton("Cancel"),
+            ]
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        placeholder="Tap Select Users or enter @username / ID...",
+    )
+
+
+async def _start_add_user_prompt(
+    target: Message | CallbackQuery,
+    client: Client,
+    ctx: BotContext,
+    user_id: int,
+    chat_id: int,
+    *,
+    step: str,
+    role_label: str,
+    message_id: int | None = None,
+) -> None:
+    await ctx.store.save_wizard_state(
+        WizardState(
+            user_id=user_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            wizard_type="access",
+            step=step,
+        )
+    )
+    await safe_edit_or_reply(
+        target,
+        f"{e(':shield:')} <b>Add {role_label}</b>\n\n"
+        "• Tap <b>👥 Select Users</b> in the keyboard below to pick user(s) from Telegram,\n"
+        "• Or send their <b>@username</b> (e.g. <code>@username</code>),\n"
+        "• Or send their numeric Telegram <b>user ID</b> / forward a message from them:",
+        reply_markup=back_to_menu_keyboard("menu:users"),
+    )
+    await client.send_message(
+        chat_id=chat_id,
+        text="👇 Tap <b>👥 Select Users</b> to open Telegram's user selector, or type an @username / ID:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_select_users_reply_kb(),
+    )
 
 
 async def _send_users_menu(target: Message | CallbackQuery, ctx: BotContext) -> None:

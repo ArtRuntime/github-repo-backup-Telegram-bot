@@ -672,7 +672,7 @@ class MonitorService:
         compare_url: Optional[str] = None,
         force: bool = False,
     ) -> bool:
-        commit_key = f"{repo.github_repo_id}:{branch}:{sha}"
+        commit_key = f"{repo.repo_id}:{branch}:{sha}"
         if not force and await self._store.commit_exists(commit_key):
             return False
 
@@ -710,7 +710,7 @@ class MonitorService:
     ) -> UploadTask:
         account_id = repo.assigned_account_id
         if not account_id:
-            default_acc = await self._store.get_default_account()
+            default_acc = await self._store.get_default_account(owner_id=repo.added_by_admin_id)
             account_id = default_acc.account_id if default_acc else None
 
         task = UploadTask(

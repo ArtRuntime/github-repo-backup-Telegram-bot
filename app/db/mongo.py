@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -70,7 +71,14 @@ class MongoStore:
         )
 
         await self.db["repositories"].create_index([("repo_id", ASCENDING)], unique=True)
-        await self.db["repositories"].create_index([("github_repo_id", ASCENDING)], unique=True)
+        try:
+            await self.db["repositories"].drop_index("github_repo_id_1")
+        except Exception:
+            pass
+        await self.db["repositories"].create_index(
+            [("added_by_admin_id", ASCENDING), ("github_repo_id", ASCENDING)],
+            unique=True,
+        )
 
         await self.db["commits"].create_index([("commit_key", ASCENDING)], unique=True)
         await self.db["commits"].create_index(
@@ -142,7 +150,10 @@ class MongoStore:
     # ------------------------------------------------------------------
     async def create_account(self, account: TelegramAccount) -> None:
         if account.is_default:
-            await self.db["accounts"].update_many({}, {"$set": {"is_default": False}})
+            await self.db["accounts"].update_many(
+                {"added_by_admin_id": account.added_by_admin_id},
+                {"$set": {"is_default": False}},
+            )
         await self.db["accounts"].insert_one(account.model_dump())
 
     async def get_account(self, account_id: str) -> Optional[TelegramAccount]:
@@ -155,24 +166,63 @@ class MongoStore:
         )
         return TelegramAccount.model_validate(doc) if doc else None
 
-    async def list_accounts(self) -> list[TelegramAccount]:
-        cursor = self.db["accounts"].find({}, {"_id": 0}).sort("date_added", ASCENDING)
+    async def list_accounts(self, owner_id: Optional[int] = None) -> list[TelegramAccount]:
+        query: dict[str, Any] = {"added_by_admin_id": owner_id} if owner_id is not None else {}
+        cursor = self.db["accounts"].find(query, {"_id": 0}).sort("date_added", ASCENDING)
         return [TelegramAccount.model_validate(doc) async for doc in cursor]
 
-    async def get_default_account(self) -> Optional[TelegramAccount]:
-        doc = await self.db["accounts"].find_one({"is_default": True}, {"_id": 0})
-        if doc:
-            return TelegramAccount.model_validate(doc)
-        doc = await self.db["accounts"].find_one(
-            {"status": AccountStatus.ACTIVE.value}, {"_id": 0}
-        )
-        return TelegramAccount.model_validate(doc) if doc else None
+    async def get_default_account(self, owner_id: Optional[int] = None) -> Optional[TelegramAccount]:
+        if owner_id is not None:
+            doc = await self.db["accounts"].find_one(
+                {"added_by_admin_id": owner_id, "is_default": True, "status": AccountStatus.ACTIVE.value},
+                {"_id": 0},
+            )
+            if doc:
+                return TelegramAccount.model_validate(doc)
+            doc = await self.db["accounts"].find_one(
+                {"added_by_admin_id": owner_id, "status": AccountStatus.ACTIVE.value},
+                {"_id": 0},
+            )
+            if doc:
+                return TelegramAccount.model_validate(doc)
 
-    async def set_default_account(self, account_id: str) -> bool:
+        app_settings = await self.get_settings()
+        if app_settings.admin_user_ids:
+            cursor = self.db["accounts"].find(
+                {
+                    "added_by_admin_id": {"$in": app_settings.admin_user_ids},
+                    "status": AccountStatus.ACTIVE.value,
+                },
+                {"_id": 0},
+            )
+            admin_accounts = [TelegramAccount.model_validate(d) async for d in cursor]
+            if admin_accounts:
+                return random.choice(admin_accounts)
+
+        if owner_id is None:
+            doc = await self.db["accounts"].find_one(
+                {"is_default": True, "status": AccountStatus.ACTIVE.value}, {"_id": 0}
+            )
+            if doc:
+                return TelegramAccount.model_validate(doc)
+            doc = await self.db["accounts"].find_one(
+                {"status": AccountStatus.ACTIVE.value}, {"_id": 0}
+            )
+            return TelegramAccount.model_validate(doc) if doc else None
+        return None
+
+    async def set_default_account(
+        self, account_id: str, owner_id: Optional[int] = None
+    ) -> bool:
         acc = await self.get_account(account_id)
         if not acc:
             return False
-        await self.db["accounts"].update_many({}, {"$set": {"is_default": False}})
+        if owner_id is not None and acc.added_by_admin_id != owner_id:
+            return False
+        await self.db["accounts"].update_many(
+            {"added_by_admin_id": acc.added_by_admin_id},
+            {"$set": {"is_default": False}},
+        )
         await self.db["accounts"].update_one(
             {"account_id": account_id}, {"$set": {"is_default": True}}
         )
@@ -339,14 +389,23 @@ class MongoStore:
         doc = await self.db["repositories"].find_one({"repo_id": repo_id}, {"_id": 0})
         return RepositoryConfig.model_validate(doc) if doc else None
 
-    async def get_repository_by_github_id(self, github_repo_id: int) -> Optional[RepositoryConfig]:
-        doc = await self.db["repositories"].find_one(
-            {"github_repo_id": github_repo_id}, {"_id": 0}
-        )
+    async def get_repository_by_github_id(
+        self, github_repo_id: int, owner_id: Optional[int] = None
+    ) -> Optional[RepositoryConfig]:
+        query: dict[str, Any] = {"github_repo_id": github_repo_id}
+        if owner_id is not None:
+            query["added_by_admin_id"] = owner_id
+        doc = await self.db["repositories"].find_one(query, {"_id": 0})
         return RepositoryConfig.model_validate(doc) if doc else None
 
-    async def list_repositories(self, only_enabled: bool = False) -> list[RepositoryConfig]:
-        query = {"enabled": True} if only_enabled else {}
+    async def list_repositories(
+        self, only_enabled: bool = False, owner_id: Optional[int] = None
+    ) -> list[RepositoryConfig]:
+        query: dict[str, Any] = {}
+        if only_enabled:
+            query["enabled"] = True
+        if owner_id is not None:
+            query["added_by_admin_id"] = owner_id
         cursor = self.db["repositories"].find(query, {"_id": 0}).sort("created_at", ASCENDING)
         return [RepositoryConfig.model_validate(doc) async for doc in cursor]
 
@@ -380,12 +439,8 @@ class MongoStore:
         )
 
     async def delete_repository(self, repo_id: str) -> bool:
-        repo = await self.get_repository(repo_id)
         res = await self.db["repositories"].delete_one({"repo_id": repo_id})
-        if repo:
-            await self.db["commits"].delete_many({"github_repo_id": repo.github_repo_id})
-        else:
-            await self.db["commits"].delete_many({"repo_id": repo_id})
+        await self.db["commits"].delete_many({"repo_id": repo_id})
         await self.db["upload_tasks"].update_many(
             {"repo_id": repo_id, "status": TaskStatus.PENDING.value},
             {"$set": {"status": TaskStatus.CANCELLED.value, "updated_at": utc_now()}},
@@ -425,11 +480,19 @@ class MongoStore:
         await self.db["upload_tasks"].update_one({"task_id": task_id}, {"$set": fields})
 
     async def list_tasks_by_status(
-        self, statuses: list[TaskStatus], limit: int = 100
+        self,
+        statuses: list[TaskStatus],
+        limit: int = 100,
+        repo_ids: Optional[list[str]] = None,
     ) -> list[UploadTask]:
+        query: dict[str, Any] = {"status": {"$in": [s.value for s in statuses]}}
+        if repo_ids is not None:
+            if not repo_ids:
+                return []
+            query["repo_id"] = {"$in": repo_ids}
         cursor = (
             self.db["upload_tasks"]
-            .find({"status": {"$in": [s.value for s in statuses]}}, {"_id": 0})
+            .find(query, {"_id": 0})
             .sort("created_at", ASCENDING)
             .limit(limit)
         )
@@ -458,9 +521,19 @@ class MongoStore:
         await self.db["archive_history"].insert_one(record.model_dump())
 
     async def list_archive_history(
-        self, repo_id: Optional[str] = None, skip: int = 0, limit: int = 10
+        self,
+        repo_id: Optional[str] = None,
+        repo_ids: Optional[list[str]] = None,
+        skip: int = 0,
+        limit: int = 10,
     ) -> tuple[list[ArchiveRecord], int]:
-        query = {"repo_id": repo_id} if repo_id else {}
+        query: dict[str, Any] = {}
+        if repo_id:
+            query["repo_id"] = repo_id
+        elif repo_ids is not None:
+            if not repo_ids:
+                return [], 0
+            query["repo_id"] = {"$in": repo_ids}
         total = await self.db["archive_history"].count_documents(query)
         cursor = (
             self.db["archive_history"]

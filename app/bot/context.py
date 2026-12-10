@@ -74,6 +74,54 @@ class BotContext:
         id_note = f"\nYour Telegram ID: <code>{requester_id}</code>" if requester_id else ""
         return f"Unauthorized. Ask {admin_contact} for allow access.{id_note}"
 
+    async def can_access_repo(self, user_id: Optional[int], repo_owner_id: int) -> bool:
+        if user_id is None:
+            return False
+        if user_id == repo_owner_id:
+            return True
+        return await self.is_admin(user_id)
+
+    async def can_manage_account(self, user_id: Optional[int], acc_owner_id: int) -> bool:
+        if user_id is None:
+            return False
+        if user_id == acc_owner_id:
+            return True
+        return await self.is_admin(user_id)
+
+
+async def resolve_telegram_user_target(client: Client, raw: str) -> tuple[Optional[int], str]:
+    """Resolve a numeric Telegram ID or @username / t.me link to (user_id, label)."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, "Empty user input."
+    for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix):].split("/", 1)[0].split("?", 1)[0].strip()
+            break
+    if cleaned.lstrip("-").isdigit():
+        uid = int(cleaned)
+        if uid <= 0:
+            return None, "Telegram user ID must be a positive number."
+        return uid, str(uid)
+
+    uname = cleaned.lstrip("@")
+    if not uname or len(uname) < 3 or any(ch.isspace() for ch in uname):
+        return None, "Enter a valid numeric user ID, @username, or pick from Select Users."
+
+    try:
+        user = await client.get_users(uname)
+        if getattr(user, "is_bot", False):
+            return None, "Bots cannot be added as users."
+        uid = int(user.id)
+        label = f"@{user.username}" if getattr(user, "username", None) else str(uid)
+        return uid, label
+    except Exception as exc:
+        return (
+            None,
+            f"Could not find Telegram user @{html.escape(uname)} ({html.escape(type(exc).__name__)}). "
+            "Try the <b>Select Users</b> popup button or enter their numeric Telegram ID.",
+        )
+
 
 async def safe_edit_or_reply(
     target: Message | CallbackQuery,

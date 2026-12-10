@@ -13,16 +13,27 @@ from app.bot.keyboards import back_to_menu_keyboard
 from app.models.task import TaskStatus
 
 
+async def _user_scope(
+    ctx: BotContext, user_id: int | None
+) -> tuple[bool, list[str] | None, set[str] | None]:
+    if user_id is None or await ctx.is_admin(user_id):
+        return True, None, None
+    repos = await ctx.store.list_repositories(owner_id=user_id)
+    accounts = await ctx.store.list_accounts(owner_id=user_id)
+    return False, [r.repo_id for r in repos], {a.account_id for a in accounts}
+
+
 def register_task_handlers(bot: Client, ctx: BotContext) -> None:
     @bot.on_message(filters.command("sync"))
     async def cmd_sync(_client: Client, message: Message) -> None:
         if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
+        uid = message.from_user.id
         parts = message.text.split(maxsplit=1)
         if len(parts) == 2:
             repo_id = parts[1].strip()
             repo = await ctx.store.get_repository(repo_id)
-            if not repo:
+            if not repo or not await ctx.can_access_repo(uid, repo.added_by_admin_id):
                 await safe_edit_or_reply(message, "Repository not found.")
                 return
             queued = await ctx.monitor.sync_repository(repo_id)
@@ -32,7 +43,8 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
                 f"{queued} new commit(s) queued.",
             )
         else:
-            repos = await ctx.store.list_repositories(only_enabled=True)
+            owner_filter = None if await ctx.is_admin(uid) else uid
+            repos = await ctx.store.list_repositories(only_enabled=True, owner_id=owner_filter)
             total = 0
             for r in repos:
                 total += await ctx.monitor.sync_repository(r.repo_id)
@@ -46,6 +58,7 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
     async def cmd_archive(_client: Client, message: Message) -> None:
         if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
+        uid = message.from_user.id
         parts = message.text.split()
         if len(parts) < 3:
             await safe_edit_or_reply(
@@ -55,7 +68,7 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
         repo_id = parts[1].strip()
         sha = parts[2].strip()
         repo = await ctx.store.get_repository(repo_id)
-        if not repo:
+        if not repo or not await ctx.can_access_repo(uid, repo.added_by_admin_id):
             await safe_edit_or_reply(message, "Repository not found.")
             return
         branch = parts[3].strip() if len(parts) >= 4 else repo.default_branch
@@ -74,9 +87,15 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
     async def cmd_history(_client: Client, message: Message) -> None:
         if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
+        uid = message.from_user.id
         parts = message.text.split(maxsplit=1)
         repo_id = parts[1].strip() if len(parts) == 2 else None
-        await _send_history(message, ctx, page=0, repo_id=repo_id)
+        if repo_id:
+            repo = await ctx.store.get_repository(repo_id)
+            if not repo or not await ctx.can_access_repo(uid, repo.added_by_admin_id):
+                await safe_edit_or_reply(message, "Repository not found.")
+                return
+        await _send_history(message, ctx, page=0, repo_id=repo_id, user_id=uid)
 
     @bot.on_callback_query(filters.regex(r"^menu:history:(\d+)$"))
     async def cb_history(_client: Client, query: CallbackQuery) -> None:
@@ -85,7 +104,7 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
             return
         page = int(query.data.split(":")[2])
         await query.answer()
-        await _send_history(query, ctx, page=page)
+        await _send_history(query, ctx, page=page, user_id=query.from_user.id)
 
     @bot.on_callback_query(filters.regex(r"^menu:tasks:(\d+)$"))
     async def cb_tasks(_client: Client, query: CallbackQuery) -> None:
@@ -93,16 +112,18 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
             await query.answer("Unauthorized", show_alert=True)
             return
         await query.answer()
-        await _send_tasks_overview(query, ctx)
+        await _send_tasks_overview(query, ctx, user_id=query.from_user.id)
 
     @bot.on_callback_query(filters.regex(r"^tasks:(retry_failed|cancel_pending)$"))
     async def cb_task_actions(_client: Client, query: CallbackQuery) -> None:
         if not await ctx.is_authorized(query.from_user.id):
             await query.answer("Unauthorized", show_alert=True)
             return
+        uid = query.from_user.id
+        _, repo_ids, _ = await _user_scope(ctx, uid)
         action = query.data.split(":")[1]
         if action == "retry_failed":
-            failed = await ctx.store.list_tasks_by_status([TaskStatus.FAILED], limit=50)
+            failed = await ctx.store.list_tasks_by_status([TaskStatus.FAILED], limit=50, repo_ids=repo_ids)
             count = 0
             for t in failed:
                 await ctx.store.update_task_fields(
@@ -113,19 +134,25 @@ def register_task_handlers(bot: Client, ctx: BotContext) -> None:
                     count += 1
             await query.answer(f"Re-queued {count} failed task(s).")
         elif action == "cancel_pending":
-            pending = await ctx.store.list_tasks_by_status([TaskStatus.PENDING], limit=100)
+            pending = await ctx.store.list_tasks_by_status([TaskStatus.PENDING], limit=100, repo_ids=repo_ids)
             for t in pending:
                 await ctx.store.update_task_fields(t.task_id, {"status": TaskStatus.CANCELLED.value})
             await query.answer(f"Cancelled {len(pending)} pending task(s).")
-        await _send_tasks_overview(query, ctx)
+        await _send_tasks_overview(query, ctx, user_id=uid)
 
 
 async def _send_history(
-    target: Message | CallbackQuery, ctx: BotContext, *, page: int, repo_id: str | None = None
+    target: Message | CallbackQuery,
+    ctx: BotContext,
+    *,
+    page: int,
+    repo_id: str | None = None,
+    user_id: int | None = None,
 ) -> None:
     per_page = 5
+    _, repo_ids, _ = await _user_scope(ctx, user_id)
     records, total = await ctx.store.list_archive_history(
-        repo_id=repo_id, skip=page * per_page, limit=per_page
+        repo_id=repo_id, repo_ids=repo_ids, skip=page * per_page, limit=per_page
     )
     if not records:
         await safe_edit_or_reply(
@@ -154,10 +181,15 @@ async def _send_history(
     )
 
 
-async def _send_tasks_overview(target: Message | CallbackQuery, ctx: BotContext) -> None:
+async def _send_tasks_overview(
+    target: Message | CallbackQuery, ctx: BotContext, *, user_id: int | None = None
+) -> None:
+    is_admin, repo_ids, account_ids = await _user_scope(ctx, user_id)
     active = ctx.account_manager.get_active_uploads_summary()
-    pending = await ctx.store.list_tasks_by_status([TaskStatus.PENDING], limit=10)
-    failed = await ctx.store.list_tasks_by_status([TaskStatus.FAILED], limit=10)
+    if not is_admin and account_ids is not None:
+        active = {aid: tmap for aid, tmap in active.items() if aid in account_ids}
+    pending = await ctx.store.list_tasks_by_status([TaskStatus.PENDING], limit=10, repo_ids=repo_ids)
+    failed = await ctx.store.list_tasks_by_status([TaskStatus.FAILED], limit=10, repo_ids=repo_ids)
 
     lines = [f"{e(':hourglass_flowing_sand:')} <b>Active &amp; Queued Tasks</b>", ""]
     if active:

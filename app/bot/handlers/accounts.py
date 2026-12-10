@@ -14,28 +14,41 @@ from app.bot.keyboards import back_to_menu_keyboard, confirm_keyboard, paginated
 from app.models.account import AccountStatus, AuthSessionPurpose
 
 
+async def _get_owned_account(ctx: BotContext, user_id: int | None, acc_id: str):
+    acc = await ctx.store.get_account(acc_id)
+    if not acc:
+        return None, "Account not found."
+    if not await ctx.can_manage_account(user_id, acc.added_by_admin_id):
+        return None, "Access denied: you can only manage or delete Telegram accounts added by you."
+    return acc, None
+
+
 def register_account_handlers(bot: Client, ctx: BotContext) -> None:
     @bot.on_message(filters.command("adduseraccount"))
     async def cmd_add_account(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         await _start_auth_link(message, ctx, message.from_user.id, message.chat.id)
 
     @bot.on_message(filters.command(["useraccounts", "accountstatus"]))
     async def cmd_list_accounts(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
-        await _send_accounts_list(message, ctx, page=0)
+        await _send_accounts_list(message, ctx, page=0, user_id=message.from_user.id)
 
     @bot.on_message(filters.command("pauseuseraccount"))
     async def cmd_pause_account(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/pauseuseraccount &lt;account_id&gt;</code>")
             return
-        ok = await ctx.account_manager.pause_account(parts[1].strip())
+        acc, err = await _get_owned_account(ctx, message.from_user.id, parts[1].strip())
+        if not acc:
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
+            return
+        ok = await ctx.account_manager.pause_account(acc.account_id)
         await safe_edit_or_reply(
             message,
             f"{e(':pause_button:')} Account paused." if ok else "Account not found.",
@@ -43,13 +56,17 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command("resumeuseraccount"))
     async def cmd_resume_account(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/resumeuseraccount &lt;account_id&gt;</code>")
             return
-        ok = await ctx.account_manager.resume_account(parts[1].strip())
+        acc, err = await _get_owned_account(ctx, message.from_user.id, parts[1].strip())
+        if not acc:
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
+            return
+        ok = await ctx.account_manager.resume_account(acc.account_id)
         await safe_edit_or_reply(
             message,
             f"{e(':play_button:')} Account resumed." if ok else "Failed to resume account (check status/reauth).",
@@ -57,13 +74,17 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command("setdefaultaccount"))
     async def cmd_set_default(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/setdefaultaccount &lt;account_id&gt;</code>")
             return
-        ok = await ctx.store.set_default_account(parts[1].strip())
+        acc, err = await _get_owned_account(ctx, message.from_user.id, parts[1].strip())
+        if not acc:
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
+            return
+        ok = await ctx.store.set_default_account(acc.account_id)
         await safe_edit_or_reply(
             message,
             f"{e(':star:')} Default uploading account updated." if ok else "Account not found.",
@@ -71,7 +92,7 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command(["reauthaccount", "loginuseraccount"]))
     async def cmd_reauth(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
@@ -81,9 +102,9 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
             await safe_edit_or_reply(message, "Usage: <code>/reauthaccount &lt;account_id&gt;</code>")
             return
         acc_id = parts[1].strip()
-        acc = await ctx.store.get_account(acc_id)
+        acc, err = await _get_owned_account(ctx, message.from_user.id, acc_id)
         if not acc:
-            await safe_edit_or_reply(message, "Account not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
             return
         await _start_auth_link(
             message,
@@ -96,13 +117,17 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command(["checkaccount", "validateaccount"]))
     async def cmd_check_account(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/checkaccount &lt;account_id&gt;</code>")
             return
         acc_id = parts[1].strip()
+        acc, err = await _get_owned_account(ctx, message.from_user.id, acc_id)
+        if not acc:
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
+            return
         ok, detail = await ctx.account_manager.validate_account(acc_id)
         icon = "✅" if ok else "⚠️"
         await safe_edit_or_reply(
@@ -113,16 +138,16 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command("logoutuseraccount"))
     async def cmd_logout_account(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/logoutuseraccount &lt;account_id&gt;</code>")
             return
         acc_id = parts[1].strip()
-        acc = await ctx.store.get_account(acc_id)
+        acc, err = await _get_owned_account(ctx, message.from_user.id, acc_id)
         if not acc:
-            await safe_edit_or_reply(message, "Account not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
             return
         await safe_edit_or_reply(
             message,
@@ -134,16 +159,16 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_message(filters.command("removeuseraccount"))
     async def cmd_remove(_client: Client, message: Message) -> None:
-        if not await ctx.is_admin(message.from_user.id if message.from_user else None):
+        if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
         parts = message.text.split(maxsplit=1)
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/removeuseraccount &lt;account_id&gt;</code>")
             return
         acc_id = parts[1].strip()
-        acc = await ctx.store.get_account(acc_id)
+        acc, err = await _get_owned_account(ctx, message.from_user.id, acc_id)
         if not acc:
-            await safe_edit_or_reply(message, "Account not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Account not found.')}")
             return
         await safe_edit_or_reply(
             message,
@@ -154,46 +179,62 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
 
     @bot.on_callback_query(filters.regex(r"^menu:accounts:(\d+)$"))
     async def cb_accounts_list(_client: Client, query: CallbackQuery) -> None:
-        if not await ctx.is_admin(query.from_user.id):
+        if not await ctx.is_authorized(query.from_user.id):
             await query.answer("Unauthorized", show_alert=True)
             return
         page = int(query.data.split(":")[2])
         await query.answer()
-        await _send_accounts_list(query, ctx, page=page)
+        await _send_accounts_list(query, ctx, page=page, user_id=query.from_user.id)
 
     @bot.on_callback_query(filters.regex(r"^acc:(.+)$"))
     async def cb_account_action(_client: Client, query: CallbackQuery) -> None:
-        if not await ctx.is_admin(query.from_user.id):
+        if not await ctx.is_authorized(query.from_user.id):
             await query.answer("Unauthorized", show_alert=True)
             return
+        uid = query.from_user.id
         parts = query.data.split(":")
         action = parts[1]
 
         if action == "add":
             await query.answer()
-            await _start_auth_link(query, ctx, query.from_user.id, query.message.chat.id)
+            await _start_auth_link(query, ctx, uid, query.message.chat.id)
             return
 
         acc_id = parts[2] if len(parts) > 2 else ""
+        if action == "cancel_auth":
+            sess = await ctx.store.get_auth_session(acc_id)
+            if sess and sess.requested_by_admin_id != uid and not await ctx.is_admin(uid):
+                await query.answer("You can only cancel your own login session.", show_alert=True)
+                return
+            await ctx.account_manager.cancel_auth_session(acc_id, edit_bot_message=False)
+            await query.answer("Login session cancelled.")
+            await _send_accounts_list(query, ctx, page=0, user_id=uid)
+            return
+
+        acc, err = await _get_owned_account(ctx, uid, acc_id)
+        if not acc:
+            await query.answer(err or "Account not found.", show_alert=True)
+            return
+
         if action == "view":
             await query.answer()
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "pause":
             await ctx.account_manager.pause_account(acc_id)
             await query.answer("Account paused.")
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "resume":
             ok = await ctx.account_manager.resume_account(acc_id)
             await query.answer("Resumed." if ok else "Resume failed; reauth may be required.", show_alert=not ok)
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "default":
             await ctx.store.set_default_account(acc_id)
             await query.answer("Default account updated.")
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "check":
             ok, detail = await ctx.account_manager.validate_account(acc_id)
             await query.answer(detail[:180], show_alert=True)
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "logout":
             await query.answer()
             await safe_edit_or_reply(
@@ -205,21 +246,17 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
         elif action == "logout_confirm":
             ok, detail = await ctx.account_manager.logout_account(acc_id)
             await query.answer(detail[:180], show_alert=True)
-            await _send_account_detail(query, ctx, acc_id)
+            await _send_account_detail(query, ctx, acc_id, user_id=uid)
         elif action == "reauth":
             await query.answer()
             await _start_auth_link(
                 query,
                 ctx,
-                query.from_user.id,
+                uid,
                 query.message.chat.id,
                 purpose=AuthSessionPurpose.REAUTH,
                 target_account_id=acc_id,
             )
-        elif action == "cancel_auth":
-            await ctx.account_manager.cancel_auth_session(acc_id, edit_bot_message=False)
-            await query.answer("Login session cancelled.")
-            await _send_accounts_list(query, ctx, page=0)
         elif action == "remove":
             await query.answer()
             await safe_edit_or_reply(
@@ -230,7 +267,7 @@ def register_account_handlers(bot: Client, ctx: BotContext) -> None:
         elif action == "remove_confirm":
             await ctx.account_manager.remove_account(acc_id)
             await query.answer("Account removed.")
-            await _send_accounts_list(query, ctx, page=0)
+            await _send_accounts_list(query, ctx, page=0, user_id=uid)
 
 
 async def _start_auth_link(
@@ -281,8 +318,11 @@ async def _start_auth_link(
         await ctx.account_manager.register_auth_message(session.token, sent_msg.id, ttl_sec)
 
 
-async def _send_accounts_list(target: Message | CallbackQuery, ctx: BotContext, page: int) -> None:
-    accounts = await ctx.store.list_accounts()
+async def _send_accounts_list(
+    target: Message | CallbackQuery, ctx: BotContext, page: int, *, user_id: int | None = None
+) -> None:
+    owner_filter = None if (user_id is None or await ctx.is_admin(user_id)) else user_id
+    accounts = await ctx.store.list_accounts(owner_id=owner_filter)
     if not accounts:
         kb = InlineKeyboardMarkup(
             [
@@ -324,13 +364,29 @@ async def _send_accounts_list(target: Message | CallbackQuery, ctx: BotContext, 
     )
 
 
-async def _send_account_detail(target: Message | CallbackQuery, ctx: BotContext, account_id: str) -> None:
+async def _send_account_detail(
+    target: Message | CallbackQuery,
+    ctx: BotContext,
+    account_id: str,
+    *,
+    user_id: int | None = None,
+) -> None:
     acc = await ctx.store.get_account(account_id)
     if not acc:
         await safe_edit_or_reply(target, "Account not found.", reply_markup=back_to_menu_keyboard("menu:accounts:0"))
         return
+    is_admin = await ctx.is_admin(user_id) if user_id is not None else True
+    if user_id is not None and not await ctx.can_manage_account(user_id, acc.added_by_admin_id):
+        await safe_edit_or_reply(
+            target,
+            "❌ Access denied: you can only view or manage Telegram accounts added by you.",
+            reply_markup=back_to_menu_keyboard("menu:accounts:0"),
+        )
+        return
 
     assigned = await ctx.store.list_repositories_for_account(account_id)
+    if user_id is not None and not is_admin:
+        assigned = [r for r in assigned if r.added_by_admin_id == user_id]
     runtime = ctx.account_manager.get_runtime(account_id)
     active = runtime.active_tasks if runtime else {}
     text = format_account_details(acc, assigned, active)

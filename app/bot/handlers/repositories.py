@@ -22,7 +22,7 @@ from pyrogram.types import (
     ReplyKeyboardRemove,
 )
 
-from app.bot.context import BotContext, safe_edit_or_reply
+from app.bot.context import BotContext, resolve_telegram_user_target, safe_edit_or_reply
 from app.bot.permissions import check_bot_chat_permissions, format_permission_fallback_html
 from app.bot.formatters import e, format_repo_details
 from app.bot.handlers.start_menu import add_github_token_to_pool, clear_github_token_pool
@@ -37,6 +37,17 @@ from app.models.repository import (
 )
 from app.models.settings import WizardState
 from app.services.github_client import GitHubError, GitHubNotFoundError
+
+
+async def _get_owned_repo(
+    ctx: BotContext, user_id: int | None, repo_id: str
+) -> tuple[Optional[RepositoryConfig], Optional[str]]:
+    repo = await ctx.store.get_repository(repo_id)
+    if not repo:
+        return None, "Repository not found."
+    if not await ctx.can_access_repo(user_id, repo.added_by_admin_id):
+        return None, "Access denied: this repository belongs to another user."
+    return repo, None
 
 
 def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
@@ -102,7 +113,8 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             await safe_edit_or_reply(message, f"❌ Git API error: {html.escape(str(exc))}")
             return
 
-        existing = await ctx.store.get_repository_by_github_id(meta["id"])
+        uid = message.from_user.id
+        existing = await ctx.store.get_repository_by_github_id(meta["id"], owner_id=uid)
         if existing:
             await safe_edit_or_reply(
                 message,
@@ -113,7 +125,6 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
 
         app_settings = await ctx.store.get_settings()
         default_branch = meta.get("default_branch") or "main"
-        uid = message.from_user.id
 
         state = WizardState(
             user_id=uid,
@@ -147,7 +158,8 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             return
 
         await ctx.store.save_wizard_state(state)
-        kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id)
+        picker_owner = None if await ctx.is_admin(uid) else uid
+        kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id, owner_id=picker_owner)
         await safe_edit_or_reply(
             message,
             f"{e(':speech_balloon:')} <b>Select Destination Chat for {html.escape(meta['full_name'])}</b>\n\n"
@@ -166,7 +178,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
     async def cmd_repos(_client: Client, message: Message) -> None:
         if not await ctx.is_authorized(message.from_user.id if message.from_user else None):
             return
-        await _send_repos_list(message, ctx, page=0)
+        await _send_repos_list(message, ctx, page=0, user_id=message.from_user.id)
 
     @bot.on_message(filters.command("repoinfo"))
     async def cmd_repoinfo(_client: Client, message: Message) -> None:
@@ -176,7 +188,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/repoinfo &lt;repo_id&gt;</code>")
             return
-        await _send_repo_detail(message, ctx, parts[1].strip())
+        await _send_repo_detail(message, ctx, parts[1].strip(), user_id=message.from_user.id)
 
     @bot.on_message(filters.command("pauserepo"))
     async def cmd_pauserepo(_client: Client, message: Message) -> None:
@@ -186,9 +198,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/pauserepo &lt;repo_id&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         repo.enabled = False
         await ctx.store.save_repository(repo)
@@ -202,9 +214,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/resumerepo &lt;repo_id&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         repo.enabled = True
         repo.unavailable_reason = None
@@ -219,9 +231,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/removerepo &lt;repo_id&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         await safe_edit_or_reply(
             message,
@@ -237,7 +249,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 2:
             await safe_edit_or_reply(message, "Usage: <code>/editrepo &lt;repo_id&gt;</code>")
             return
-        await _send_repo_edit_menu(message, ctx, parts[1].strip())
+        await _send_repo_edit_menu(message, ctx, parts[1].strip(), user_id=message.from_user.id)
 
     @bot.on_message(filters.command("setbranch"))
     async def cmd_setbranch(_client: Client, message: Message) -> None:
@@ -247,9 +259,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 3:
             await safe_edit_or_reply(message, "Usage: <code>/setbranch &lt;repo_id&gt; &lt;branch1,branch2&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         branches = [b.strip() for b in parts[2].split(",") if b.strip()]
         if not branches:
@@ -267,9 +279,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 3:
             await safe_edit_or_reply(message, "Usage: <code>/setinterval &lt;repo_id&gt; &lt;seconds&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         try:
             sec = int(parts[2])
@@ -290,9 +302,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 3:
             await safe_edit_or_reply(message, "Usage: <code>/setchat &lt;repo_id&gt; &lt;chat_id1,chat_id2&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         if not repo:
-            await safe_edit_or_reply(message, "Repository not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository not found.')}")
             return
         try:
             chat_ids = [int(c.strip()) for c in parts[2].split(",") if c.strip()]
@@ -349,10 +361,13 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
         if len(parts) < 3:
             await safe_edit_or_reply(message, "Usage: <code>/setrepoaccount &lt;repo_id&gt; &lt;account_id&gt;</code>")
             return
-        repo = await ctx.store.get_repository(parts[1].strip())
+        repo, err = await _get_owned_repo(ctx, message.from_user.id, parts[1].strip())
         acc = await ctx.store.get_account(parts[2].strip())
         if not repo or not acc:
-            await safe_edit_or_reply(message, "Repository or account not found.")
+            await safe_edit_or_reply(message, f"❌ {html.escape(err or 'Repository or account not found.')}")
+            return
+        if not await ctx.can_manage_account(message.from_user.id, acc.added_by_admin_id):
+            await safe_edit_or_reply(message, "❌ You can only assign Telegram accounts added by you.")
             return
         repo.assigned_account_id = acc.account_id
         await ctx.store.save_repository(repo)
@@ -368,13 +383,14 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             return
         page = int(query.data.split(":")[2])
         await query.answer()
-        await _send_repos_list(query, ctx, page=page)
+        await _send_repos_list(query, ctx, page=page, user_id=query.from_user.id)
 
     @bot.on_callback_query(filters.regex(r"^repo:(.+)$"))
     async def cb_repo_action(client: Client, query: CallbackQuery) -> None:
         if not await ctx.is_authorized(query.from_user.id):
             await query.answer("Unauthorized", show_alert=True)
             return
+        uid = query.from_user.id
         parts = query.data.split(":")
         action = parts[1]
         repo_id = parts[2] if len(parts) > 2 else ""
@@ -382,6 +398,9 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
 
         if not repo and action != "remove_confirm":
             await query.answer("Repository not found.", show_alert=True)
+            return
+        if repo and not await ctx.can_access_repo(uid, repo.added_by_admin_id):
+            await query.answer("Access denied: this repository belongs to another user.", show_alert=True)
             return
 
         if action == "view":
@@ -474,12 +493,14 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 data={"repo_id": repo_id},
             )
             await ctx.store.save_wizard_state(state)
+            picker_owner = None if await ctx.is_admin(uid) else uid
             kb = await _build_quick_chat_picker_kb(
                 client,
                 ctx,
                 query.message.chat.id,
                 cb_prefix=f"repo:pick_chat:{repo_id}:",
                 cancel_cb=f"repo:edit:{repo_id}",
+                owner_id=picker_owner,
             )
             cur_chats = ", ".join(str(c) for c in repo.destination_chat_ids) or "None"
             await safe_edit_or_reply(
@@ -510,9 +531,12 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 reply_markup=confirm_keyboard(f"repo:remove_confirm:{repo_id}", f"repo:view:{repo_id}"),
             )
         elif action == "remove_confirm":
+            if repo and not await ctx.can_access_repo(uid, repo.added_by_admin_id):
+                await query.answer("Access denied.", show_alert=True)
+                return
             await ctx.store.delete_repository(repo_id)
             await query.answer("Repository removed.")
-            await _send_repos_list(query, ctx, page=0)
+            await _send_repos_list(query, ctx, page=0, user_id=uid)
         elif action == "retry_setchat" and repo:
             state = await ctx.store.get_wizard_state(query.from_user.id)
             if not state or state.wizard_type != "setchat" or state.data.get("repo_id") != repo_id:
@@ -775,29 +799,70 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
             if not await ctx.is_admin(message.from_user.id):
                 await ctx.store.clear_wizard_state(message.from_user.id)
                 return
-            target_id: int | None = None
-            if message.forward_from:
-                target_id = message.forward_from.id
-            else:
+            raw_text = (message.text or "").strip()
+            if not shared_ids and (raw_text.lower() == "cancel" or raw_text.upper() == "NO"):
+                await ctx.store.clear_wizard_state(message.from_user.id)
+                await client.send_message(
+                    chat_id=message.chat.id,
+                    text="❌ User access update cancelled.",
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                return
+
+            resolved_targets: list[tuple[int, str]] = []
+            if getattr(message, "users_shared", None) and getattr(message.users_shared, "users", None):
+                for u in message.users_shared.users:
+                    if getattr(u, "id", None) is None:
+                        continue
+                    uname = f"@{u.username}" if getattr(u, "username", None) else (
+                        getattr(u, "first_name", None) or str(u.id)
+                    )
+                    resolved_targets.append((int(u.id), uname))
                 try:
-                    target_id = int(message.text.strip())
-                except ValueError:
+                    await client.send_message(
+                        chat_id=message.chat.id,
+                        text=f"✅ Selected {len(resolved_targets)} user(s).",
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                except Exception:
+                    pass
+            elif message.forward_from:
+                fwd = message.forward_from
+                lbl = f"@{fwd.username}" if getattr(fwd, "username", None) else str(fwd.id)
+                resolved_targets.append((fwd.id, lbl))
+            else:
+                uid_res, res_msg = await resolve_telegram_user_target(client, raw_text)
+                if uid_res is None:
                     await safe_edit_or_reply(
                         message,
-                        "❌ Send a valid numeric Telegram user ID (or forward a message from that user):",
+                        f"❌ {res_msg}",
                         reply_markup=back_to_menu_keyboard("menu:users"),
                     )
                     return
+                resolved_targets.append((uid_res, res_msg))
+                try:
+                    await client.send_message(
+                        chat_id=message.chat.id,
+                        text="✅ Processing user...",
+                        reply_markup=ReplyKeyboardRemove(),
+                    )
+                except Exception:
+                    pass
+
             app_settings = await ctx.store.get_settings()
-            if state.step == "awaiting_add_admin_id":
-                if target_id not in app_settings.admin_user_ids:
-                    app_settings.admin_user_ids.append(target_id)
-                app_settings.allowed_user_ids = [u for u in app_settings.allowed_user_ids if u != target_id]
-                role_msg = f"✅ Added administrator <code>{target_id}</code>."
-            else:
-                if target_id not in app_settings.allowed_user_ids and target_id not in app_settings.admin_user_ids:
-                    app_settings.allowed_user_ids.append(target_id)
-                role_msg = f"✅ Granted bot access to user <code>{target_id}</code>."
+            added_labels: list[str] = []
+            for target_id, label in resolved_targets:
+                if state.step == "awaiting_add_admin_id":
+                    if target_id not in app_settings.admin_user_ids:
+                        app_settings.admin_user_ids.append(target_id)
+                    app_settings.allowed_user_ids = [u for u in app_settings.allowed_user_ids if u != target_id]
+                else:
+                    if target_id not in app_settings.allowed_user_ids and target_id not in app_settings.admin_user_ids:
+                        app_settings.allowed_user_ids.append(target_id)
+                added_labels.append(f"{html.escape(label)} (<code>{target_id}</code>)")
+
+            role_verb = "administrator" if state.step == "awaiting_add_admin_id" else "allowed user(s)"
+            role_msg = f"✅ Added {role_verb}:\n" + "\n".join(f"• {item}" for item in added_labels)
             await ctx.store.save_settings(app_settings)
             await ctx.store.clear_wizard_state(message.from_user.id)
             await safe_edit_or_reply(
@@ -861,7 +926,8 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 return
             chat_ids = _parse_chat_ids(raw_text)
             if not chat_ids:
-                kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id)
+                picker_owner = None if await ctx.is_admin(uid) else uid
+                kb = await _build_quick_chat_picker_kb(client, ctx, message.chat.id, owner_id=picker_owner)
                 await safe_edit_or_reply(
                     message,
                     "❌ Invalid chat ID. Tap a past chat button, pick from the keyboard below, or type a numeric chat ID (e.g. <code>-1001234567890</code>).",
@@ -919,12 +985,14 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
 
             chat_ids = _parse_chat_ids(raw_text)
             if not chat_ids:
+                picker_owner = None if await ctx.is_admin(uid) else uid
                 kb = await _build_quick_chat_picker_kb(
                     client,
                     ctx,
                     message.chat.id,
                     cb_prefix=f"repo:pick_chat:{repo_id}:",
                     cancel_cb=f"repo:edit:{repo_id}",
+                    owner_id=picker_owner,
                 )
                 await safe_edit_or_reply(
                     message,
@@ -1012,7 +1080,7 @@ def register_repository_handlers(bot: Client, ctx: BotContext) -> None:
                 )
                 return
 
-            existing = await ctx.store.get_repository_by_github_id(meta["id"])
+            existing = await ctx.store.get_repository_by_github_id(meta["id"], owner_id=message.from_user.id)
             if existing:
                 await safe_edit_or_reply(
                     message,
@@ -1236,7 +1304,10 @@ async def _render_branch_step(target: Message | CallbackQuery, state: WizardStat
 async def _render_account_step(
     target: Message | CallbackQuery, ctx: BotContext, state: WizardState
 ) -> None:
-    accounts = [a for a in await ctx.store.list_accounts() if a.status == AccountStatus.ACTIVE]
+    owner_filter = None if await ctx.is_admin(state.user_id) else state.user_id
+    accounts = [
+        a for a in await ctx.store.list_accounts(owner_id=owner_filter) if a.status == AccountStatus.ACTIVE
+    ]
     rows: list[list[InlineKeyboardButton]] = [
         [InlineKeyboardButton(f"{e(':star:')} Use Default Account", callback_data="wizard:addrepo:account:default")]
     ]
@@ -1370,8 +1441,11 @@ async def _finalize_addrepo(
     await ctx.store.clear_wizard_state(user_id)
 
     queued = await ctx.monitor.sync_repository(repo.repo_id)
-    has_active_acc = any(
-        a.status == AccountStatus.ACTIVE for a in await ctx.store.list_accounts()
+    user_accounts = await ctx.store.list_accounts(owner_id=user_id)
+    app_settings = await ctx.store.get_settings()
+    has_active_acc = any(a.status == AccountStatus.ACTIVE for a in user_accounts) or any(
+        a.status == AccountStatus.ACTIVE and a.added_by_admin_id in app_settings.admin_user_ids
+        for a in await ctx.store.list_accounts()
     )
     extra_note = ""
     if queued > 0 and not has_active_acc:
@@ -1394,8 +1468,11 @@ async def _finalize_addrepo(
     )
 
 
-async def _send_repos_list(target: Message | CallbackQuery, ctx: BotContext, page: int) -> None:
-    repos = await ctx.store.list_repositories()
+async def _send_repos_list(
+    target: Message | CallbackQuery, ctx: BotContext, page: int, *, user_id: int | None = None
+) -> None:
+    owner_filter = None if (user_id is None or await ctx.is_admin(user_id)) else user_id
+    repos = await ctx.store.list_repositories(owner_id=owner_filter)
     if not repos:
         kb = InlineKeyboardMarkup(
             [
@@ -1432,9 +1509,11 @@ async def _send_repos_list(target: Message | CallbackQuery, ctx: BotContext, pag
     )
 
 
-async def _send_repo_detail(target: Message | CallbackQuery, ctx: BotContext, repo_id: str) -> None:
+async def _send_repo_detail(
+    target: Message | CallbackQuery, ctx: BotContext, repo_id: str, *, user_id: int | None = None
+) -> None:
     repo = await ctx.store.get_repository(repo_id)
-    if not repo:
+    if not repo or (user_id is not None and not await ctx.can_access_repo(user_id, repo.added_by_admin_id)):
         await safe_edit_or_reply(target, "Repository not found.", reply_markup=back_to_menu_keyboard("menu:repos:0"))
         return
 
@@ -1464,9 +1543,11 @@ async def _send_repo_detail(target: Message | CallbackQuery, ctx: BotContext, re
     await safe_edit_or_reply(target, text, reply_markup=kb)
 
 
-async def _send_repo_edit_menu(target: Message | CallbackQuery, ctx: BotContext, repo_id: str) -> None:
+async def _send_repo_edit_menu(
+    target: Message | CallbackQuery, ctx: BotContext, repo_id: str, *, user_id: int | None = None
+) -> None:
     repo = await ctx.store.get_repository(repo_id)
-    if not repo:
+    if not repo or (user_id is not None and not await ctx.can_access_repo(user_id, repo.added_by_admin_id)):
         await safe_edit_or_reply(target, "Repository not found.", reply_markup=back_to_menu_keyboard("menu:repos:0"))
         return
     kb = InlineKeyboardMarkup(
@@ -1541,8 +1622,9 @@ async def _build_quick_chat_picker_kb(
     *,
     cb_prefix: str = "wizard:addrepo:quick_chat:",
     cancel_cb: str = "wizard:addrepo:cancel",
+    owner_id: Optional[int] = None,
 ) -> InlineKeyboardMarkup:
-    repos = await ctx.store.list_repositories()
+    repos = await ctx.store.list_repositories(owner_id=owner_id)
     seen: list[int] = []
     for r in repos:
         for cid in r.destination_chat_ids:

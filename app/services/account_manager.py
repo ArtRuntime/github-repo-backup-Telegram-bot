@@ -10,6 +10,7 @@ import gc
 import html
 import logging
 import math
+import random
 import re
 import secrets
 import struct
@@ -1365,7 +1366,7 @@ class AccountManager:
                 f"This Telegram account ({display_name}) is already connected as {existing.account_id}."
             )
 
-        all_accounts = await self._store.list_accounts()
+        user_accounts = await self._store.list_accounts(owner_id=session.requested_by_admin_id)
         settings = await self._store.get_settings()
         account = TelegramAccount(
             account_id=f"acc_{secrets.token_hex(4)}",
@@ -1376,7 +1377,7 @@ class AccountManager:
             is_premium=is_premium,
             encrypted_session_string=encrypted_session,
             status=AccountStatus.ACTIVE,
-            is_default=(len(all_accounts) == 0),
+            is_default=(len(user_accounts) == 0),
             max_concurrent_uploads=settings.default_account_concurrency,
             added_by_admin_id=session.requested_by_admin_id,
             date_added=now,
@@ -1440,18 +1441,30 @@ class AccountManager:
             active_accounts = [
                 a for a in await self._store.list_accounts() if a.status == AccountStatus.ACTIVE
             ]
+            repo = await self._store.get_repository(task.repo_id)
+            app_settings = await self._store.get_settings()
+            if repo:
+                own_accounts = [a for a in active_accounts if a.added_by_admin_id == repo.added_by_admin_id]
+                if own_accounts:
+                    pool = own_accounts
+                else:
+                    pool = [
+                        a for a in active_accounts if a.added_by_admin_id in app_settings.admin_user_ids
+                    ]
+                    if not pool and repo.added_by_admin_id in app_settings.admin_user_ids:
+                        pool = active_accounts
+            else:
+                pool = [
+                    a for a in active_accounts if a.added_by_admin_id in app_settings.admin_user_ids
+                ] or active_accounts
 
-            def _load_score(acc: TelegramAccount) -> tuple[int, int]:
+            random.shuffle(pool)
+
+            def _load_score(acc: TelegramAccount) -> int:
                 rt = self._runtimes.get(acc.account_id)
-                load = (
-                    (len(rt.active_tasks) + len(rt.queued_task_ids))
-                    if rt
-                    else 0
-                )
-                # Prefer default account when loads are tied
-                return (load, 0 if acc.is_default else 1)
+                return (len(rt.active_tasks) + len(rt.queued_task_ids)) if rt else 0
 
-            for candidate in sorted(active_accounts, key=_load_score):
+            for candidate in sorted(pool, key=_load_score):
                 if candidate.account_id not in self._runtimes:
                     await self._start_account_runtime(candidate)
                 if candidate.account_id in self._runtimes:

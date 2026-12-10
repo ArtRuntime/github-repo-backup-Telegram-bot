@@ -9,7 +9,29 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from app.bot.formatters import e
 
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
+def main_menu_keyboard(*, is_admin: bool = True) -> InlineKeyboardMarkup:
+    if not is_admin:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"{e(':file_folder:')} Repositories", callback_data="menu:repos:0"),
+                    InlineKeyboardButton(f"{e(':bust_in_silhouette:')} Accounts", callback_data="menu:accounts:0"),
+                ],
+                [
+                    InlineKeyboardButton(f"{e(':hourglass_flowing_sand:')} Tasks & Queue", callback_data="menu:tasks:0"),
+                    InlineKeyboardButton(f"{e(':scroll:')} Archive History", callback_data="menu:history:0"),
+                ],
+                [
+                    InlineKeyboardButton(f"{e(':arrows_counterclockwise:')} Sync All", callback_data="menu:sync_all"),
+                    InlineKeyboardButton(f"{e(':question:')} Help", callback_data="menu:help"),
+                ],
+                [
+                    InlineKeyboardButton(f"{e(':plus:')} Add Repository", callback_data="wizard:addrepo:start"),
+                    InlineKeyboardButton(f"{e(':lock:')} Add Account", callback_data="acc:add"),
+                ],
+            ]
+        )
+
     return InlineKeyboardMarkup(
         [
             [
@@ -26,10 +48,13 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(f"{e(':shield:')} Users & Access", callback_data="menu:users"),
-                InlineKeyboardButton(f"{e(':arrows_counterclockwise:')} Sync All", callback_data="menu:sync_all"),
+                InlineKeyboardButton(f"{e(':plus:')} Allow User", callback_data="users:add_allowed"),
             ],
             [
                 InlineKeyboardButton(f"{e(':key:')} GitHub Tokens", callback_data="menu:ghtokens"),
+                InlineKeyboardButton(f"{e(':arrows_counterclockwise:')} Sync All", callback_data="menu:sync_all"),
+            ],
+            [
                 InlineKeyboardButton(f"{e(':question:')} Help", callback_data="menu:help"),
             ],
             [
